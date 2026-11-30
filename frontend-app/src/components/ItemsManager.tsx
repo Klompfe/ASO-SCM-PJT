@@ -12,6 +12,7 @@ import { parseMappingFile, checkStyleExists, commitMapping, type ParsedStyleResu
 import { MappingPreviewModal } from './MappingPreviewModal';
 import { StyleReviewList } from './StyleReviewList';
 import { OuterFabricSupplementPanel } from './OuterFabricSupplementPanel';
+import { OuterFabricCompositionFillPanel } from './OuterFabricCompositionFillPanel';
 import { getErrorMessage } from '../utils/errorMessage';
 import { getMaterialCategories, type MaterialCategory } from '../api/materialCategories.service';
 import { getMaterialPackagingUnitRules, type MaterialPackagingUnitRule } from '../api/materialPackagingUnitRules.service';
@@ -189,6 +190,8 @@ export const ItemsManager: React.FC<ItemsManagerProps> = ({ onOrderItem, onBulkO
   const [selectedStyle, setSelectedStyle] = useState<ParsedStyleResult | null>(null);
   const [parsedStyles, setParsedStyles] = useState<ParsedStyleResult[]>([]);
   const [existsMap, setExistsMap] = useState<Record<string, boolean>>({});
+  // PR-265: 업로드 때 등록 확인이 실패한 번호(메모리에만, 보관하지 않음) — 겉감 혼용률 구역이 "점검하지 못한 스타일"로 알린다.
+  const [existsCheckFailed, setExistsCheckFailed] = useState<string[]>([]);
   const [bulkApproving, setBulkApproving] = useState(false);
   const [bulkProgress, setBulkProgress] = useState(0);
   // PR-132: 일괄승인 결과(스타일별 알림) 요약 — 확인이 필요한 차이가 있는 스타일을 놓치지 않게 화면에 남긴다.
@@ -868,6 +871,7 @@ export const ItemsManager: React.FC<ItemsManagerProps> = ({ onOrderItem, onBulkO
     setError(null);
     setParsedStyles([]);
     setExistsMap({});
+    setExistsCheckFailed([]);
     setBulkResults(null);
     setFailuresBySheet({});
     setRestoredCount(null);
@@ -877,17 +881,20 @@ export const ItemsManager: React.FC<ItemsManagerProps> = ({ onOrderItem, onBulkO
 
       // 시트별로 이미 등록된 styleNo인지 확인해 목록에 "이미 등록됨" 배지를 띄운다.
       const styleNos = styles.map(s => s.styleNo).filter((v): v is string => !!v);
+      const failedChecks: string[] = [];
       const results = await Promise.all(
         styleNos.map(async (styleNo) => {
           try {
             const { exists } = await checkStyleExists(styleNo);
             return [styleNo, exists] as const;
           } catch {
+            failedChecks.push(styleNo);
             return [styleNo, false] as const;
           }
         }),
       );
       setExistsMap(Object.fromEntries(results));
+      setExistsCheckFailed(failedChecks);
     } catch (err: any) {
       console.error(err);
       setError(getErrorMessage(err, '파일 분석에 실패했습니다.'));
@@ -1099,6 +1106,7 @@ export const ItemsManager: React.FC<ItemsManagerProps> = ({ onOrderItem, onBulkO
     if (confirmMessage && !window.confirm(confirmMessage)) return;
     setParsedStyles([]);
     setExistsMap({});
+    setExistsCheckFailed([]);
     setFailuresBySheet({});
     setBulkResults(null);
     setRestoredCount(null);
@@ -1198,6 +1206,8 @@ export const ItemsManager: React.FC<ItemsManagerProps> = ({ onOrderItem, onBulkO
           {bulkResults && <BulkApproveResult results={bulkResults.results} skipped={bulkResults.skipped} onDismiss={() => setBulkResults(null)} />}
           {/* PR-259: 이미 등록된 스타일에 겉감 행만 일괄 보충(서버 PR-258). 등록된 스타일이 없으면 아무것도 그리지 않는다. */}
           <OuterFabricSupplementPanel styles={parsedStyles} existsMap={existsMap} />
+          {/* PR-265: 이미 등록된 스타일의 비어 있는 겉감 혼용률만 채우기(서버 PR-264). */}
+          <OuterFabricCompositionFillPanel styles={parsedStyles} existsMap={existsMap} existsCheckFailed={existsCheckFailed} />
           <StyleReviewList
             styles={parsedStyles}
             existsMap={existsMap}

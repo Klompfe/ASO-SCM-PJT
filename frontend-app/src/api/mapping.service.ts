@@ -51,6 +51,12 @@ export const checkOuterFabricSupplement = (payload: { styleNo: string; bomItems:
 export const runOuterFabricSupplement = (payload: { styleNo: string; bomItems: unknown[] }): Promise<unknown> =>
   apiClient.post('/mapping/outer-fabric-supplement', payload, { timeout: OUTER_FABRIC_RUN_TIMEOUT_MS });
 
+// PR-265: 겉감 혼용률 일괄 채우기(서버 PR-264). 위 겉감 보충과 같은 규약 — 인터셉터가 푼 본문을 그대로 돌려주고, 해석은 outerFabricCompositionFill.ts 가 한다.
+export const checkOuterFabricCompositionFill = (payload: { styleNo: string; bomItems: unknown[] }): Promise<unknown> =>
+  apiClient.post('/mapping/outer-fabric-composition-fill/check', payload, { timeout: OUTER_FABRIC_CHECK_TIMEOUT_MS });
+export const runOuterFabricCompositionFill = (payload: { styleNo: string; bomItems: unknown[] }): Promise<unknown> =>
+  apiClient.post('/mapping/outer-fabric-composition-fill', payload, { timeout: OUTER_FABRIC_RUN_TIMEOUT_MS });
+
 // PR-132: 응답의 notices(NEEDS_REVIEW/AUTO_APPLIED 구조화 알림)와 warnings(문자열 배열, 호환용)를 화면이 그대로 쓴다.
 export type { CommitResponse, CommitNotice } from '../utils/commitNotices';
 export const commitMapping = (payload: { styleNo: string; overviewData: any; bomItems: any[] }): Promise<import('../utils/commitNotices').CommitResponse> =>

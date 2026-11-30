@@ -170,15 +170,21 @@ export function previewOuterRow(style: UploadedStyle, outerRowIndex: number | un
 }
 
 // ── 선택 규칙 ──────────────────────────────────────────────────────────
-export const isSelectable = (row: Pick<SupplementRow, 'check'>, doneKeys: ReadonlySet<string>, key: string): boolean =>
+// PR-265: 겉감 혼용률 채우기 구역도 같은 선택 규칙을 쓴다(타입만 넓혔고 동작은 같다) — 상태가 'eligible' 이고 완료되지 않은 행만 선택된다.
+export interface SelectableRow {
+  key: string;
+  check?: { status: string };
+}
+
+export const isSelectable = (row: Pick<SelectableRow, 'check'>, doneKeys: ReadonlySet<string>, key: string): boolean =>
   row.check?.status === 'eligible' && !doneKeys.has(key);
 
-export function selectAllEligible(rows: SupplementRow[], doneKeys: ReadonlySet<string>): Set<string> {
+export function selectAllEligible(rows: SelectableRow[], doneKeys: ReadonlySet<string>): Set<string> {
   return new Set(rows.filter((r) => isSelectable(r, doneKeys, r.key)).map((r) => r.key));
 }
 
 // 선택 가능한 행만 토글(보충 가능이 아니거나 이미 보충된 행은 선택되지 않는다).
-export function toggleSelection(selected: ReadonlySet<string>, rows: SupplementRow[], doneKeys: ReadonlySet<string>, key: string): Set<string> {
+export function toggleSelection(selected: ReadonlySet<string>, rows: SelectableRow[], doneKeys: ReadonlySet<string>, key: string): Set<string> {
   const row = rows.find((r) => r.key === key);
   const next = new Set(selected);
   if (!row || !isSelectable(row, doneKeys, key)) {
@@ -191,7 +197,7 @@ export function toggleSelection(selected: ReadonlySet<string>, rows: SupplementR
 }
 
 // 실행 대상 = 선택된 것 중 지금도 선택 가능한 것(성공한 스타일 재전송 방지).
-export function runnableTargets<T extends UploadedStyle>(rows: SupplementRow<T>[], selected: ReadonlySet<string>, doneKeys: ReadonlySet<string>): SupplementRow<T>[] {
+export function runnableTargets<R extends SelectableRow>(rows: R[], selected: ReadonlySet<string>, doneKeys: ReadonlySet<string>): R[] {
   return rows.filter((r) => selected.has(r.key) && isSelectable(r, doneKeys, r.key));
 }
 
