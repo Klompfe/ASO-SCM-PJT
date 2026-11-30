@@ -41,6 +41,12 @@ import { normalizeForFuzzyMatch } from '../../boms/utils/bom-name-normalize.util
 import { findOuterFabricPair } from '../utils/outer-fabric-pair.util';
 import { judgeOuterFabricSupplement, type SupplementJudgement } from '../utils/outer-fabric-supplement.util';
 import { isOuterFabricCategory } from '../../sales-orders/utils/vision-guardrails.util';
+import {
+  judgeOuterFabricCompositionFill,
+  COMPOSITION_FILL_MESSAGES,
+  type FillJudgement,
+  type FillLiveRow,
+} from '../utils/outer-fabric-composition-fill.util';
 
 // PR-132: commit()이 사용자에게 알려야 하는 두 종류의 사실을 문자열 패턴이 아니라 구조로 구분한다.
 // - NEEDS_REVIEW: 병합 중 "자동 반영을 보류"했다 → 사용자가 확인하고 필요하면 수동으로 고쳐야 한다.
@@ -133,6 +139,13 @@ export interface OuterFabricSupplementResponse extends SupplementJudgement {
   applied: boolean;
   addedBomItemId?: number;
   createdMaterial?: boolean;
+}
+
+// PR-264: 겉감 혼용률 채우기 판정/실행 응답. 적용 성공은 applied:true 이고 eligible:true(PR-258 과 같은 규약).
+export interface OuterFabricCompositionFillResponse extends FillJudgement {
+  styleNo: string;
+  applied: boolean;
+  updatedBomItemId?: number;
 }
 
 // PR-235: hasExistingBom=false면 rows는 항상 빈 배열(화면은 비교 없이 바로 저장
@@ -776,16 +789,8 @@ export class MappingCommitService {
           ? await manager.findOne(MasterStyle, { where: { styleNo }, relations: ['overview'] })
           : null;
 
-      let lockedBomId: number | null = null;
-      if (apply && style && this.dataSource.options.type === 'postgres') {
-        // 동시 요청이 겹쳐 겉감 행이 둘 생기지 않도록 활성 BOM 행을 잠근다(잠금을 얻은 뒤에 아래에서 행을 다시 읽어 판정한다).
-        const light = await manager.find(Bom, { where: { style: { styleNo } } });
-        const pickedLight = pickActiveBom(light);
-        if (pickedLight) {
-          await manager.createQueryBuilder(Bom, 'b').setLock('pessimistic_write').where('b.id = :id', { id: pickedLight.id }).getOne();
-          lockedBomId = pickedLight.id;
-        }
-      }
+      // 동시 요청이 겹쳐 겉감 행이 둘 생기지 않도록 활성 BOM 행을 잠근다(잠금을 얻은 뒤에 아래에서 행을 다시 읽어 판정한다).
+      const lockedBomId = apply && style ? await this.lockActiveBomRow(manager, styleNo) : null;
 
       const boms = style ? await manager.find(Bom, { where: { style: { styleNo } }, relations: ['items', 'items.material'] }) : [];
       const bom = pickActiveBom(boms);
@@ -817,6 +822,91 @@ export class MappingCommitService {
       await queryRunner.commitTransaction();
       this.logger.log(`겉감 보충: BomItem #${saved.id} 추가(스타일 BOM #${lockedBomId ?? bom.id})`);
       return { styleNo, applied: true, addedBomItemId: saved.id, createdMaterial: material.created, ...judgement };
+    } catch (err) {
+      if (apply && queryRunner.isTransactionActive) await queryRunner.rollbackTransaction();
+      if (err instanceof BadRequestException || err instanceof NotFoundException) throw err;
+      throw new InternalServerErrorException(err);
+    } finally {
+      await queryRunner.release();
+    }
+  }
+
+  // PR-258: PostgreSQL 에서만 활성 BOM 행 하나를 잠근다(호출 측의 트랜잭션 매니저를 그대로 쓴다). SQLite 는 건너뛴다.
+  // 잠금 쿼리가 실패하면 예외가 그대로 올라가 호출 측이 롤백한다(잠금 없이 계속 쓰지 않는다). 겉감 보충과 혼용률 채우기가 같이 쓴다.
+  private async lockActiveBomRow(manager: EntityManager, styleNo: string): Promise<number | null> {
+    if (this.dataSource.options.type !== 'postgres') return null;
+    const light = await manager.find(Bom, { where: { style: { styleNo } } });
+    const picked = pickActiveBom(light);
+    if (!picked) return null;
+    await manager.createQueryBuilder(Bom, 'b').setLock('pessimistic_write').where('b.id = :id', { id: picked.id }).getOne();
+    return picked.id;
+  }
+
+  // PR-264: 겉감 혼용률 일괄 채우기 — 읽기 전용 사전 판정. 쓰기 쿼리 없음(SELECT 만).
+  async checkOuterFabricCompositionFill(payload: BomDiffRequestDto): Promise<OuterFabricCompositionFillResponse> {
+    return this.runOuterFabricCompositionFill(payload, false);
+  }
+
+  // PR-264: 실행 — 한 트랜잭션 안에서 라이브 상태로 판정을 다시 수행하고, eligible 일 때만 기존 겉감 행 1개의 composition 한 칸을 채운다.
+  async fillOuterFabricComposition(payload: BomDiffRequestDto): Promise<OuterFabricCompositionFillResponse> {
+    return this.runOuterFabricCompositionFill(payload, true);
+  }
+
+  private async runOuterFabricCompositionFill(payload: BomDiffRequestDto, apply: boolean): Promise<OuterFabricCompositionFillResponse> {
+    const styleNo = payload?.styleNo;
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    if (apply) await queryRunner.startTransaction();
+    const manager = queryRunner.manager;
+    try {
+      const validStyleNo = typeof styleNo === 'string' && styleNo.trim() !== '';
+      const style = validStyleNo ? await manager.findOne(MasterStyle, { where: { styleNo } }) : null;
+      if (apply && style) await this.lockActiveBomRow(manager, styleNo);
+
+      const boms = style ? await manager.find(Bom, { where: { style: { styleNo } }, relations: ['items'] }) : [];
+      const items = pickActiveBom(boms)?.items ?? null;
+      const liveRows: FillLiveRow[] | null = items
+        ? items.map((i) => ({
+            bomItemId: i.id,
+            category: i.category ?? null,
+            spec: i.spec ?? null,
+            consumption: i.consumption == null ? null : Number(i.consumption),
+            composition: i.composition ?? null,
+          }))
+        : null;
+
+      const judgement = judgeOuterFabricCompositionFill({ styleNo, registered: !!style, liveRows, incomingRows: payload?.bomItems });
+      const responseStyleNo = typeof styleNo === 'string' ? styleNo : '';
+      const target = liveRows?.find((r) => r.bomItemId === judgement.targetBomItemId);
+      if (!apply || !judgement.eligible || !target) {
+        if (apply) await queryRunner.rollbackTransaction();
+        return { styleNo: responseStyleNo, applied: false, ...judgement };
+      }
+
+      // composition 한 칸만 UPDATE 한다(엔티티 save 를 쓰지 않는다). 판정 때 읽은 값 그대로일 때만 쓴다 — BOM 행 잠금을
+      // 거치지 않는 다른 수정(BOM 화면의 행 수정 등)이 그 사이에 값을 넣었으면 0행이 되어 덮어쓰지 않는다.
+      const update = manager
+        .createQueryBuilder()
+        .update(BomItem)
+        .set({ composition: judgement.incomingComposition as string })
+        .where('id = :id', { id: target.bomItemId });
+      if (target.composition == null) update.andWhere('composition IS NULL');
+      else update.andWhere('composition = :previous', { previous: target.composition });
+      const result = await update.execute();
+      if (result.affected !== 1) {
+        await queryRunner.rollbackTransaction();
+        return {
+          ...judgement,
+          styleNo: responseStyleNo,
+          applied: false,
+          eligible: false,
+          reason: 'CHANGED_DURING_RUN',
+          message: COMPOSITION_FILL_MESSAGES.CHANGED_DURING_RUN,
+        };
+      }
+      await queryRunner.commitTransaction();
+      this.logger.log(`겉감 혼용률 채움: BomItem #${target.bomItemId}`);
+      return { styleNo: responseStyleNo, applied: true, updatedBomItemId: target.bomItemId, ...judgement };
     } catch (err) {
       if (apply && queryRunner.isTransactionActive) await queryRunner.rollbackTransaction();
       if (err instanceof BadRequestException || err instanceof NotFoundException) throw err;

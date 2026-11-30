@@ -61,6 +61,22 @@ export class MappingCommitController {
     return await this.mappingCommitService.supplementOuterFabric(payload);
   }
 
+  // PR-264: 겉감 혼용률 일괄 채우기 — 기존 겉감 행 1개의 빈 혼용률 칸만 채운다(행 추가·삭제·다른 값 변경 없음).
+  // 요청 모양·HTTP 규약은 위 겉감 보충과 같다.
+  @ApiOperation({ summary: '겉감 혼용률 채우기 가능 여부 사전 판정(읽기 전용, 저장 안 함)' })
+  @Post('outer-fabric-composition-fill/check')
+  @HttpCode(200)
+  async outerFabricCompositionFillCheck(@Body() payload: BomDiffRequestDto) {
+    return await this.mappingCommitService.checkOuterFabricCompositionFill(payload);
+  }
+
+  @ApiOperation({ summary: '비어 있는 겉감 혼용률 1칸 채우기(트랜잭션 안에서 다시 판정, 적격일 때만 갱신)' })
+  @Post('outer-fabric-composition-fill')
+  @HttpCode(200)
+  async outerFabricCompositionFill(@Body() payload: BomDiffRequestDto) {
+    return await this.mappingCommitService.fillOuterFabricComposition(payload);
+  }
+
   // PR-198: 비교 화면에서 사람이 고른 행별 동작(덮어쓰기/추가/제거/교체)을 적용한다.
   @ApiOperation({ summary: '비교 화면에서 고른 행별 동작을 BOM에 적용' })
   @Post('bom-reconcile')
