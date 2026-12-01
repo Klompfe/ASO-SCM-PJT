@@ -1,5 +1,11 @@
 import { checkComposition, isOuterFabricCategory, COMPOSITION_MAX_LENGTH_VISION } from '../../sales-orders/utils/vision-guardrails.util';
 import { cleanComposition } from './composition-update.util';
+import {
+  expandCompositionAbbreviation,
+  compositionsEquivalent,
+  type CompositionExpansionStatus,
+  type CompositionExpansionReason,
+} from './composition-abbreviation.util';
 
 // PR-264: 겉감 혼용률 일괄 채우기 — 서버 판정(순수 함수, DB 접근 없음). 엑셀의 겉감 혼용률을 기존 겉감 계열 행의 "빈 칸"에만 채운다.
 // 확신할 수 없으면 채우지 않고 사유 코드 하나를 돌려준다(fail-closed). 판정 순서가 곧 사유 우선순위다.
@@ -17,6 +23,8 @@ export type OuterFabricCompositionFillReason =
   | 'FILE_MISMATCH'
   | 'ALREADY_FILLED_SAME'
   | 'CONFLICT_DIFFERENT'
+  // PR-266: 약어 모양인데 확실히 풀 수 없는 값은 빈 칸에 채우지 않는다.
+  | 'COMPOSITION_UNRECOGNIZED'
   // 실행 전용: 판정과 쓰기 사이에 그 칸의 값이 바뀌어 쓰지 않았다(서비스의 조건부 UPDATE 가 0행).
   | 'CHANGED_DURING_RUN';
 
@@ -57,7 +65,12 @@ export interface FillJudgement {
   outerRowIndex?: number; // 입력 행 목록에서 겉감 행의 인덱스
   targetBomItemId?: number; // 기존 겉감 행(1줄로 확정된 경우)
   existingComposition?: string; // ALREADY_FILLED_SAME · CONFLICT_DIFFERENT 에서만(알림용)
-  incomingComposition?: string; // 채울(채우려던) 값
+  incomingComposition?: string; // 채울(채우려던) 값 — PR-266: 약어를 풀 수 있으면 풀이 결과
+  // PR-266(추가 필드): 엑셀 원문(앞뒤 공백 제거), 풀이 결과(없으면 null), 풀이 상태와 해석 불가 사유. 값 단계까지 간 경우에만 있다.
+  sourceComposition?: string;
+  expandedComposition?: string | null;
+  expansionStatus?: CompositionExpansionStatus;
+  expansionDetail?: CompositionExpansionReason;
   info: FillInfo;
 }
 
@@ -73,6 +86,7 @@ export const COMPOSITION_FILL_MESSAGES: Record<OuterFabricCompositionFillReason 
   FILE_MISMATCH: '규격·요척이 기존 자재명세와 충분히 맞지 않아 채우지 않았습니다(다른 스타일의 파일이거나 값 표기가 다를 수 있음).',
   ALREADY_FILLED_SAME: '이미 같은 혼용률이 입력되어 있습니다.',
   CONFLICT_DIFFERENT: '이미 다른 혼용률이 입력되어 있어 기존 값을 유지했습니다.',
+  COMPOSITION_UNRECOGNIZED: '혼용률 약어를 해석할 수 없어 채우지 않았습니다(사전에 없는 약어이거나 합계가 100이 아닐 수 있음). 직접 확인해 주세요.',
   CHANGED_DURING_RUN: '확인하는 사이에 값이 바뀌어 채우지 않았습니다. 다시 점검해 주세요.',
 };
 
@@ -144,10 +158,17 @@ export function judgeOuterFabricCompositionFill(input: FillJudgeInput): FillJudg
   const incomingOuter = rows[outerRowIndex];
   extra.outerRowIndex = outerRowIndex;
 
-  // 값은 trim 과 자리표시자 처리만 거친다(약어·'%' 유무·대소문자 그대로).
-  const incomingComposition = checkComposition(incomingOuter.composition, null).composition;
-  if (incomingComposition == null) return no('NO_INCOMING_COMPOSITION');
-  extra.incomingComposition = incomingComposition;
+  // 원문은 trim 과 자리표시자 처리만 거친다. PR-266: 약어를 확실히 풀 수 있으면 풀이 결과가 채울 값이고, 약어가 아니면 원문 그대로다.
+  const sourceComposition = checkComposition(incomingOuter.composition, null).composition;
+  if (sourceComposition == null) return no('NO_INCOMING_COMPOSITION');
+  const expansion = expandCompositionAbbreviation(sourceComposition);
+  const incomingComposition = expansion.status === 'EXPANDED' ? (expansion.value as string) : sourceComposition;
+  extra.sourceComposition = sourceComposition;
+  extra.expandedComposition = expansion.status === 'EXPANDED' ? incomingComposition : null;
+  extra.expansionStatus = expansion.status;
+  if (expansion.reason) extra.expansionDetail = expansion.reason;
+  // 해석 불가인 값은 "채울 값"이 아니다(빈 칸이면 아래에서 거부, 기존 값이 있으면 비교용으로만 원문을 보여 준다).
+  if (expansion.status !== 'UNRECOGNIZED') extra.incomingComposition = incomingComposition;
 
   // 같은 파일 가드 ① 겉감 행: 둘 다 값이 있는 항목은 같아야 하고, 규격·요척 중 하나는 실제로 비교돼야 한다.
   info.outerSpec = compare(specValue(target.spec), specValue(incomingOuter.spec));
@@ -184,8 +205,11 @@ export function judgeOuterFabricCompositionFill(input: FillJudgeInput): FillJudg
   const existing = filledComposition(target.composition);
   if (existing != null) {
     extra.existingComposition = existing;
-    return no(existing === incomingComposition ? 'ALREADY_FILLED_SAME' : 'CONFLICT_DIFFERENT');
+    extra.incomingComposition = incomingComposition;
+    // PR-266: 표기만 다르면(%·쉼표·순서·약어) 같은 값. 확실하지 않으면 앞뒤 공백을 뺀 문자열 비교다. 기존 값은 어느 경우에도 바꾸지 않는다.
+    return no(compositionsEquivalent(existing, sourceComposition) ? 'ALREADY_FILLED_SAME' : 'CONFLICT_DIFFERENT');
   }
+  if (expansion.status === 'UNRECOGNIZED') return no('COMPOSITION_UNRECOGNIZED');
 
   return { eligible: true, message: COMPOSITION_FILL_MESSAGES.ELIGIBLE, ...extra, info };
 }

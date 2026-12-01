@@ -18,12 +18,14 @@ export const FILL_KNOWN_REASONS = [
   'FILE_MISMATCH',
   'ALREADY_FILLED_SAME',
   'CONFLICT_DIFFERENT',
+  // PR-266
+  'COMPOSITION_UNRECOGNIZED',
   'CHANGED_DURING_RUN',
 ] as const;
 export type FillReason = (typeof FILL_KNOWN_REASONS)[number];
 
 // 'eligible' 이라는 이름은 PR-259 의 선택 규칙(isSelectable)과 맞춘 것이다 — 이 상태만 선택할 수 있다.
-export type FillStatus = 'eligible' | 'alreadyFilled' | 'conflict' | 'notPossible' | 'mismatch' | 'needsCheck';
+export type FillStatus = 'eligible' | 'alreadyFilled' | 'conflict' | 'notPossible' | 'mismatch' | 'unrecognized' | 'needsCheck';
 
 export const FILL_STATUS_LABEL: Record<FillStatus, string> = {
   eligible: '채울 수 있음',
@@ -31,6 +33,7 @@ export const FILL_STATUS_LABEL: Record<FillStatus, string> = {
   conflict: '다른 값 있음',
   notPossible: '채울 수 없음',
   mismatch: '다른 파일로 보임',
+  unrecognized: '약어 해석 불가',
   needsCheck: '확인 필요',
 };
 
@@ -40,6 +43,7 @@ export const FILL_BADGE_CLASS: Record<FillStatus, string> = {
   conflict: 'bg-orange-100 text-orange-800 border border-orange-300',
   notPossible: 'bg-yellow-100 text-yellow-800 border border-yellow-300',
   mismatch: 'bg-purple-100 text-purple-800 border border-purple-300',
+  unrecognized: 'bg-amber-100 text-amber-900 border border-amber-400',
   needsCheck: 'bg-red-100 text-red-700 border border-red-300',
 };
 
@@ -54,6 +58,7 @@ export const FILL_REASON_TO_STATUS: Record<FillReason, FillStatus> = {
   INCOMING_OUTER_FABRIC_NOT_ONE: 'notPossible',
   NO_INCOMING_COMPOSITION: 'notPossible',
   FILE_MISMATCH: 'mismatch',
+  COMPOSITION_UNRECOGNIZED: 'unrecognized',
   INVALID_INPUT: 'needsCheck',
   CHANGED_DURING_RUN: 'needsCheck',
 };
@@ -67,6 +72,7 @@ export const FILL_REASON_TEXT: Record<string, string> = {
   NO_INCOMING_COMPOSITION: '엑셀에 겉감 혼용률이 비어 있습니다.',
   ALREADY_FILLED_SAME: '엑셀과 같은 혼용률이 이미 입력되어 있습니다.',
   CONFLICT_DIFFERENT: '기존 값을 유지합니다.',
+  COMPOSITION_UNRECOGNIZED: '엑셀 혼용률을 해석할 수 없어 채우지 않습니다(사전에 없는 약어이거나 합계가 100이 아님). 직접 확인해 주세요.',
   INVALID_INPUT: '입력을 해석할 수 없어 확인이 필요합니다.',
   CHANGED_DURING_RUN: '실행 중 값이 바뀌어 채우지 않았습니다. 다시 점검하세요.',
   DUPLICATE: '같은 스타일 번호가 업로드 목록에 둘 이상이라 어느 시트가 맞는지 판단할 수 없습니다 — 한 시트만 남기고 다시 점검하세요.',
@@ -89,7 +95,9 @@ export interface FillCheckState {
   status: FillStatus;
   reason?: string;
   message?: string;
-  incomingComposition?: string; // 엑셀의 겉감 혼용률(서버가 돌려준 원문)
+  incomingComposition?: string; // 채울 값(PR-266: 서버가 약어를 풀었으면 풀이값, 아니면 엑셀 원문)
+  sourceComposition?: string; // PR-266: 엑셀 원문 — 풀었거나 해석할 수 없을 때만 담는다
+  expansionDetail?: string; // PR-266: 해석 불가 사유 코드
   existingComposition?: string; // 이미 저장된 값
   outerRowIndex?: number; // 업로드 행 목록에서 엑셀 겉감 행의 인덱스
   targetBomItemId?: number; // 채울 대상 기존 BOM 행 번호
@@ -118,6 +126,26 @@ export interface FillRequestStyle {
 
 const bad = (message?: string): FillCheckState => ({ status: 'needsCheck', reason: 'BAD_RESPONSE', ...(message ? { message } : {}) });
 
+// 보낸 엑셀 겉감 행의 혼용률(앞뒤 공백 제거). 인덱스가 이상하거나 값이 없으면 undefined.
+const sentComposition = (request: FillRequestStyle, index: unknown): string | undefined => {
+  const sent = isIndex(index) ? request.bomItems?.[index]?.composition : undefined;
+  return sent == null ? undefined : String(sent).trim();
+};
+
+// PR-266: 풀이 필드가 있는 응답에서 "채울 값"이 보낸 값과 앞뒤가 맞는지 확인한다. 필드가 하나도 없는 응답(이전 서버)은 이전처럼
+// 채울 값이 보낸 값과 같아야 한다. 맞으면 화면에 원문을 따로 보여 줄 값(풀었을 때만)을 돌려주고, 안 맞으면 null.
+function verifyFillValue(res: Record<string, unknown>, sent: string | undefined, incoming: string): { source?: string } | null {
+  const { expansionStatus, sourceComposition, expandedComposition } = res;
+  if (sent == null) return null;
+  if (expansionStatus === undefined && sourceComposition === undefined && expandedComposition === undefined) {
+    return sent === incoming ? {} : null;
+  }
+  if (sourceComposition !== sent) return null;
+  if (expansionStatus === 'EXPANDED') return expandedComposition === incoming ? { source: sent } : null;
+  if (expansionStatus === 'NOT_ABBREVIATION') return expandedComposition === null && incoming === sent ? {} : null;
+  return null;
+}
+
 // 사전 점검(check) 응답 → 화면 상태. 응답은 axios 인터셉터가 이미 { data } 를 벗긴 본문이다(여기서 다시 벗기지 않는다).
 // 상태를 화면에 보여 주는 데 필요한 값이 하나라도 없거나 이상하면 "확인 필요".
 export function interpretFillCheckResponse(res: unknown, request: FillRequestStyle): FillCheckState {
@@ -131,10 +159,13 @@ export function interpretFillCheckResponse(res: unknown, request: FillRequestSty
   if (eligible) {
     const incomingComposition = text(res.incomingComposition);
     if (reason !== undefined || !incomingComposition || !isIndex(res.outerRowIndex) || !isId(res.targetBomItemId) || !info) return bad(message);
-    // 화면에 보여 줄 값이 실제로 보낸 엑셀 겉감 행의 값과 같은지 확인한다(앞뒤 공백 제거만).
-    const sent = request.bomItems?.[res.outerRowIndex]?.composition;
-    if (sent == null || String(sent).trim() !== incomingComposition) return bad(message);
-    return { status: 'eligible', message, incomingComposition, outerRowIndex: res.outerRowIndex, targetBomItemId: res.targetBomItemId, info };
+    // 화면에 보여 줄 값이 실제로 보낸 엑셀 겉감 행에서 나온 것인지 확인한다.
+    const verified = verifyFillValue(res, sentComposition(request, res.outerRowIndex), incomingComposition);
+    if (!verified) return bad(message);
+    return {
+      status: 'eligible', message, incomingComposition, ...(verified.source ? { sourceComposition: verified.source } : {}),
+      outerRowIndex: res.outerRowIndex, targetBomItemId: res.targetBomItemId, info,
+    };
   }
 
   if (!isKnownReason(reason)) return bad(message);
@@ -147,6 +178,11 @@ export function interpretFillCheckResponse(res: unknown, request: FillRequestSty
     return { ...base, existingComposition, incomingComposition, ...(isId(res.targetBomItemId) ? { targetBomItemId: res.targetBomItemId } : {}) };
   }
   if (status === 'mismatch') return info ? { ...base, info } : bad(message);
+  if (status === 'unrecognized') {
+    const source = text(res.sourceComposition);
+    if (!source || source !== sentComposition(request, res.outerRowIndex)) return bad(message);
+    return { ...base, sourceComposition: source, ...(text(res.expansionDetail) ? { expansionDetail: res.expansionDetail as string } : {}) };
+  }
   return base;
 }
 
@@ -216,6 +252,9 @@ export function interpretFillRunResponse(res: unknown): FillRunResult {
   const incomingComposition = text(res.incomingComposition);
   if (existingComposition) state.existingComposition = existingComposition;
   if (incomingComposition) state.incomingComposition = incomingComposition;
+  const sourceComposition = text(res.sourceComposition);
+  if (status === 'unrecognized' && sourceComposition) state.sourceComposition = sourceComposition;
+  if (status === 'unrecognized' && text(res.expansionDetail)) state.expansionDetail = res.expansionDetail as string;
   const info = parseInfo(res.info);
   if (info) state.info = info;
   return { kind: 'rejected', reason, message, state };
@@ -347,6 +386,21 @@ export function describeIncomingOuterRow(
   const consumption = typeof row.consumption === 'number' && Number.isFinite(row.consumption) ? String(row.consumption) : '-';
   return `엑셀 겉감 행: 구분 ${oneLine(row.category)} · 규격 ${oneLine(row.spec)} · 요척 ${consumption}`;
 }
+
+// PR-266: 해석 불가 사유의 짧은 설명(모르는 코드면 보여 주지 않는다).
+const EXPANSION_DETAIL_TEXT: Record<string, string> = {
+  UNKNOWN_CODE: '사전에 없는 약어가 있습니다',
+  COUNT_MISMATCH: '약어 수와 비율 수가 다릅니다',
+  SUM_NOT_100: '합계가 100이 아닙니다',
+  DUPLICATE_CODE: '같은 약어가 두 번 있습니다',
+  NON_POSITIVE: '0 이하의 비율이 있습니다',
+  OTHER: '형식을 해석할 수 없습니다',
+};
+export const describeExpansionDetail = (code: string | undefined): string | null =>
+  code && Object.prototype.hasOwnProperty.call(EXPANSION_DETAIL_TEXT, code) ? EXPANSION_DETAIL_TEXT[code] : null;
+export const unrecognizedMessage = (source: string): string =>
+  `엑셀 혼용률 '${source}' 을(를) 해석할 수 없어 채우지 않습니다(사전에 없는 약어이거나 합계가 100이 아님). 직접 확인해 주세요.`;
+export const EQUIVALENCE_NOTE = '표기 형식(%·쉼표 등)이 달라도 소재와 비율이 같으면 같은 값으로 봅니다.';
 
 // PR-247/248 과 같은 판정·문구(안내만, 값은 바꾸지 않는다).
 export const ABBREVIATION_NOTICE = '약어 표기로 보입니다. 수입서류에 쓸 표기를 확인해 주세요';

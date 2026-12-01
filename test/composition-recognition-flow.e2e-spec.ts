@@ -82,12 +82,13 @@ describe('작지 인식 혼용률 → 저장 (PR-247)', () => {
     (await request(app.getHttpServer()).get('/boms').query({ styleNo }).set('Authorization', `Bearer ${token}`).expect(200)).body.data.items as any[];
   const byName = async (name: string) => (await items()).find((i) => i.material?.name === name);
 
-  it('인식 응답의 혼용률이 후처리를 거쳐 글자 그대로 저장 화면 결과에 담기고, 그대로 저장된다(안감은 인식값이 없어 기존 기본값)', async () => {
+  // PR-266(사용자 결정): 인식 결과는 글자 그대로지만, 사전에 있는 약어는 저장할 때 풀어 쓴다.
+  it('인식 응답의 혼용률이 후처리를 거쳐 글자 그대로 저장 화면 결과에 담기고, 저장 때 사전 약어는 풀린다(안감은 인식값이 없어 기존 기본값)', async () => {
     const result = await recognize();
     expect(result.bomItems[0].composition).toBe('c/p=60/40'); // 약어·소문자 그대로
     expect(result.bomItems[1].composition).toBeNull();
     await commit(result).expect(201);
-    expect((await byName(shellName)).composition).toBe('c/p=60/40');
+    expect((await byName(shellName)).composition).toBe('COTTON 60%, POLYESTER 40%');
     expect((await byName(liningName)).composition).toBe('POLYESTER 100%'); // PR-100 기존 기본값 규칙
   });
 
@@ -96,7 +97,7 @@ describe('작지 인식 혼용률 → 저장 (PR-247)', () => {
     const result = await recognize();
     expect(result.bomItems[0].composition).toBe('Cotton 100%');
     await commit(result).expect(201);
-    expect((await byName(shellName)).composition).toBe('c/p=60/40');
+    expect((await byName(shellName)).composition).toBe('COTTON 60%, POLYESTER 40%');
     await commit({ ...result, decisions: { incoming: [{ index: 0, action: 'update', overwriteComposition: true }] } }).expect(201);
     expect((await byName(shellName)).composition).toBe('Cotton 100%');
   });

@@ -91,13 +91,14 @@ describe('MATERIAL LIST 엑셀 혼용률 (PR-248)', () => {
     expect('composition' in byItem(trim)).toBe(false);
   });
 
-  it('처음 승인(commit): 읽은 혼용률이 그대로 저장된다', async () => {
+  // PR-266(사용자 결정): 사전에 있는 약어는 저장할 때 풀어 쓴다(파서 응답은 원문 그대로).
+  it('처음 승인(commit): 읽은 혼용률이 저장된다(사전에 있는 약어는 풀어서)', async () => {
     const sheet = await parse(buildXlsx([
       { category: 'S', name: shell, consumption: 1, composition: 'c/p=60/40' },
       { category: 'S', name: lining, consumption: 1 },
     ]));
     await commitSheet(sheet).expect(201);
-    expect((await byName(shell)).composition).toBe('c/p=60/40');
+    expect((await byName(shell)).composition).toBe('COTTON 60%, POLYESTER 40%');
     const lin = await byName(lining);
     expect(lin.composition ?? null).toBeNull();
   });
@@ -108,17 +109,17 @@ describe('MATERIAL LIST 엑셀 혼용률 (PR-248)', () => {
       { category: 'S', name: lining, consumption: 1, composition: 'POLYESTER 100%' }, // 비어 있음 → 채움
     ]));
     await commitSheet(sheet).expect(201);
-    expect((await byName(shell)).composition).toBe('c/p=60/40');
+    expect((await byName(shell)).composition).toBe('COTTON 60%, POLYESTER 40%');
     expect((await byName(lining)).composition).toBe('POLYESTER 100%');
 
     const emptySheet = await parse(buildXlsx([{ category: 'S', name: shell, consumption: 1 }, { category: 'S', name: lining, consumption: 1, composition: '-' }]));
     await commitSheet(emptySheet).expect(201);
-    expect((await byName(shell)).composition).toBe('c/p=60/40');
+    expect((await byName(shell)).composition).toBe('COTTON 60%, POLYESTER 40%');
     expect((await byName(lining)).composition).toBe('POLYESTER 100%');
 
     const same = await parse(buildXlsx([{ category: 'S', name: shell, consumption: 1, composition: 'c/p=60/40' }]));
     await commitSheet(same).expect(201);
-    expect((await byName(shell)).composition).toBe('c/p=60/40');
+    expect((await byName(shell)).composition).toBe('COTTON 60%, POLYESTER 40%');
   });
 
   it('bom-diff/reconcile 경로: 엑셀 혼용률이 응답에 실리고, OVERWRITE 는 요척만 바꾸며 혼용률은 조용히 바꾸지 않고, ADD 는 새 행에 저장한다', async () => {
@@ -142,7 +143,7 @@ describe('MATERIAL LIST 엑셀 혼용률 (PR-248)', () => {
     }).expect(201);
     expect(res.body.data.warnings.some((w: string) => w.includes('혼용률이 기존 값과 달라 기존 값을 유지'))).toBe(true);
     expect(Number((await byName(shell)).consumption)).toBe(2);
-    expect((await byName(shell)).composition).toBe('c/p=60/40'); // 유지
+    expect((await byName(shell)).composition).toBe('COTTON 60%, POLYESTER 40%'); // 유지
     expect((await byName(trim)).composition).toBe('ZINC 100%'); // ADD 저장
 
     // 엑셀 값이 비어 있는 OVERWRITE 는 기존 값을 지우지 않는다(필드 없음).
@@ -150,7 +151,7 @@ describe('MATERIAL LIST 엑셀 혼용률 (PR-248)', () => {
       styleNo: STYLE,
       actions: [{ type: 'OVERWRITE', bomItemId: existing.id, newItem: { itemName: shell, category: existing.category, consumption: 3 } }],
     }).expect(201);
-    expect((await byName(shell)).composition).toBe('c/p=60/40');
+    expect((await byName(shell)).composition).toBe('COTTON 60%, POLYESTER 40%');
   });
 
   it('검증: 혼용률 500자 초과는 commit/reconcile 에서 400', async () => {

@@ -13,7 +13,10 @@ import {
   FILL_TITLE,
   buildFillConfirmMessage,
   checkStateFromFillRun,
+  EQUIVALENCE_NOTE,
   describeEvidence,
+  describeExpansionDetail,
+  unrecognizedMessage,
   describeFillRun,
   describeIncomingOuterRow,
   describeMismatch,
@@ -73,7 +76,15 @@ function CheckDetail({ row, done }: { row: FillRow; done: boolean }) {
     const outer = describeIncomingOuterRow(row.style.bomItems, check.outerRowIndex);
     return (
       <div className="space-y-0.5" data-testid={`outer-fill-detail-${row.key}`}>
-        <Value label={done ? '채운 값' : '채울 값'} value={check.incomingComposition ?? ''} />
+        {check.sourceComposition ? (
+          // PR-266: 서버가 약어를 풀었으면 "엑셀 원문 → 채울 값(풀이)" 을 둘 다 보여 준다.
+          <>
+            <Value label="엑셀 원문" value={check.sourceComposition} />
+            <Value label={done ? '→ 채운 값(풀이)' : '→ 채울 값(풀이)'} value={check.incomingComposition ?? ''} />
+          </>
+        ) : (
+          <Value label={done ? '채운 값' : '채울 값'} value={check.incomingComposition ?? ''} />
+        )}
         {needsAbbreviationNotice(check.incomingComposition) && <div className="text-amber-700">{ABBREVIATION_NOTICE}</div>}
         <div>대상: 기존 겉감 행(BOM 행 #{check.targetBomItemId})</div>
         {outer && <div>{outer}</div>}
@@ -92,6 +103,11 @@ function CheckDetail({ row, done }: { row: FillRow; done: boolean }) {
           {check.info && <div className="text-gray-500">{describeEvidence(check.info)}</div>}
           <div className="text-gray-500">같은 스타일의 파일이라도 규격·요척 표기가 다르면 이렇게 나올 수 있습니다.</div>
         </>
+      ) : check.status === 'unrecognized' && check.sourceComposition ? (
+        <>
+          <div className="whitespace-pre-wrap">{unrecognizedMessage(check.sourceComposition)}</div>
+          {describeExpansionDetail(check.expansionDetail) && <div className="text-gray-500">사유: {describeExpansionDetail(check.expansionDetail)}</div>}
+        </>
       ) : (
         <div>{(check.reason && FILL_REASON_TEXT[check.reason]) || ''}</div>
       )}
@@ -109,6 +125,7 @@ export function OuterFabricCompositionFillView(p: FillViewProps) {
     <div className="border border-teal-200 rounded p-3 space-y-3 bg-teal-50/40" data-testid="outer-fill">
       <h4 className="font-semibold text-gray-800">{FILL_TITLE}</h4>
       <p className="text-sm text-gray-700" data-testid="outer-fill-intro">{FILL_INTRO_TEXT}</p>
+      <p className="text-xs text-gray-600" data-testid="outer-fill-equivalence">{EQUIVALENCE_NOTE}</p>
       {p.uncheckedCount > 0 && (
         <div className="p-2 bg-amber-50 border border-amber-300 text-amber-800 text-sm rounded" data-testid="outer-fill-unchecked">{uncheckedNotice(p.uncheckedCount)}</div>
       )}
@@ -145,7 +162,10 @@ export function OuterFabricCompositionFillView(p: FillViewProps) {
             <summary className="cursor-pointer">채울 스타일과 값 ({selectedCount})</summary>
             <ul className="list-disc pl-5 mt-1">
               {targets.map((r) => (
-                <li key={r.key}><span className="font-mono">{r.styleNo}</span> → <span className="font-mono whitespace-pre-wrap">{r.check?.incomingComposition}</span></li>
+                <li key={r.key}>
+                  <span className="font-mono">{r.styleNo}</span> → <span className="font-mono whitespace-pre-wrap">{r.check?.incomingComposition}</span>
+                  {r.check?.sourceComposition && <span className="text-gray-500"> (엑셀 원문: <span className="font-mono whitespace-pre-wrap">{r.check.sourceComposition}</span>)</span>}
+                </li>
               ))}
             </ul>
           </details>

@@ -71,8 +71,8 @@ describe('interpretFillCheckResponse (PR-265)', () => {
     expect(interpretFillCheckResponse(rejected(reason), request)).toMatchObject({ status, reason });
   });
 
-  it('① 알려진 사유 11종이 전부 매핑되고, 서버 util 의 코드 목록과 같다', async () => {
-    expect(FILL_KNOWN_REASONS).toHaveLength(11);
+  it('① 알려진 사유 12종이 전부 매핑되고, 서버 util 의 코드 목록과 같다', async () => {
+    expect(FILL_KNOWN_REASONS).toHaveLength(12); // PR-266: COMPOSITION_UNRECOGNIZED 추가
     expect(Object.keys(FILL_REASON_TO_STATUS).sort()).toEqual([...FILL_KNOWN_REASONS].sort());
     const server = (await import('../../../src/mapping/utils/outer-fabric-composition-fill.util.ts?raw')).default;
     const union = server.slice(server.indexOf('export type OuterFabricCompositionFillReason'), server.indexOf('export interface FillLiveRow'));

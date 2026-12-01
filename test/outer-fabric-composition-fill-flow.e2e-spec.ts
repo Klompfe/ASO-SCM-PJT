@@ -53,9 +53,11 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
     { category: '심지', itemName: `작지심지${tag}`, spec: 'I-90', consumption: 0.21, requiredQty: 21 },
     { category: '부자재', itemName: `작지라벨${tag}`, consumption: 1, requiredQty: 100 },
   ];
+  // PR-266: 사전에 없는 약어(X/Y)는 이제 채우지 않으므로, 채울 수 있는 합성 값은 약어가 아닌 표기를 쓴다.
+  const FILL = 'FIBERX 60%, FIBERY 40%';
   // MATERIAL LIST 파서가 내보내는 모양(colorOf·spec 문자열, 혼용률은 있을 때만).
   // composition 이 null 이면 파서처럼 필드 자체를 싣지 않는다.
-  const fileRows = (composition: string | null = 'X/Y=60/40', outer: Record<string, unknown> = {}) => [
+  const fileRows = (composition: string | null = FILL, outer: Record<string, unknown> = {}) => [
     { category: '겉감\r\nOUT-SHELL', itemName: '겉감\r\nOUT-SHELL', colorOf: '', spec: 'W-150', consumption: 1.37, requiredQty: 137, ...(composition === null ? {} : { composition }), ...outer },
     { category: '안감\r\nLINING', itemName: '안감\r\nLINING', colorOf: '', spec: 'L-110', consumption: 0.83, requiredQty: 83, composition: 'Z 100%' },
     { category: 'INTERLINING', itemName: 'INTERLINING', colorOf: '', spec: 'I-90', consumption: 0.21, requiredQty: 21 },
@@ -100,7 +102,7 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
 
     const before = await snapshot();
     const checked = await data(CHECK, body(styleNo));
-    expect(checked).toMatchObject({ styleNo, eligible: true, applied: false, targetBomItemId: target.id, outerRowIndex: 0, incomingComposition: 'X/Y=60/40' });
+    expect(checked).toMatchObject({ styleNo, eligible: true, applied: false, targetBomItemId: target.id, outerRowIndex: 0, incomingComposition: FILL });
     expect(await snapshot()).toEqual(before); // 점검은 아무것도 쓰지 않는다
 
     const ran = await data(RUN, body(styleNo));
@@ -109,14 +111,14 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
 
     const after = await snapshot();
     const table = dataSource.getMetadata(BomItem).tableName;
-    const expected = { ...before, [table]: before[table].map((r) => (r.id === target.id ? { ...r, composition: 'X/Y=60/40' } : r)) };
+    const expected = { ...before, [table]: before[table].map((r) => (r.id === target.id ? { ...r, composition: FILL } : r)) };
     for (const name of Object.keys(expected)) {
       expect(after[name]).toHaveLength(expected[name].length);
       expect(after[name]).toEqual(expect.arrayContaining(expected[name]));
     }
 
     const again = await data(CHECK, body(styleNo));
-    expect(again).toMatchObject({ eligible: false, applied: false, reason: 'ALREADY_FILLED_SAME', existingComposition: 'X/Y=60/40' });
+    expect(again).toMatchObject({ eligible: false, applied: false, reason: 'ALREADY_FILLED_SAME', existingComposition: FILL });
     // 멱등: 두 번째 실행은 쓰기 0
     expect(await data(RUN, body(styleNo))).toMatchObject({ eligible: false, applied: false, reason: 'ALREADY_FILLED_SAME' });
     expect(await snapshot()).toEqual(after);
@@ -126,7 +128,7 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
     const styleNo = `PR264-CONFLICT-${tag}`;
     await seed(styleNo, jakjiRows({ composition: 'M/N=80/20' }));
     const before = await snapshot();
-    expect(await data(RUN, body(styleNo))).toMatchObject({ applied: false, reason: 'CONFLICT_DIFFERENT', existingComposition: 'M/N=80/20', incomingComposition: 'X/Y=60/40' });
+    expect(await data(RUN, body(styleNo))).toMatchObject({ applied: false, reason: 'CONFLICT_DIFFERENT', existingComposition: 'M/N=80/20', incomingComposition: FILL });
     expect(await snapshot()).toEqual(before);
   });
 
@@ -173,10 +175,11 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
     await seed(styleNo);
     await setComposition((await outerOf(styleNo)).id, previous);
     expect(await data(RUN, body(styleNo))).toMatchObject({ applied: true, eligible: true });
-    expect((await outerOf(styleNo)).composition).toBe('X/Y=60/40');
+    expect((await outerOf(styleNo)).composition).toBe(FILL);
   });
 
-  it.each(['X/Y=60/40', 'a/b/c=50/30/20', 'X 60 Y 40', 'Xy 60% Z 40%'])('값 %p 은 변형 없이(앞뒤 공백만 제거) 저장한다', async (value) => {
+  // PR-266: 약어 모양인데 풀 수 없는 값(X/Y=…, a/b/c=…)은 채우지 않는다 — 아래 "PR-266" 테스트가 거부를 확인한다. 약어가 아닌 값은 이전처럼 그대로 저장한다.
+  it.each(['FIBERX 100%', 'SYNTHETIC BLEND 60%, OTHER 40%', 'X 60 Y 40', 'Xy 60% Z 40%'])('값 %p 은 변형 없이(앞뒤 공백만 제거) 저장한다', async (value) => {
     const styleNo = `PR264-RAW-${value.replace(/\W/g, '')}-${tag}`;
     await seed(styleNo);
     await data(RUN, body(styleNo, fileRows(`  ${value}  `)));
@@ -222,7 +225,7 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
     const results = await Promise.all([post(RUN).send(body(styleNo)), post(RUN).send(body(styleNo))]);
     // 한 요청은 적용되고 다른 요청은 거부 또는 실패(SQLite 단일 연결의 트랜잭션 충돌).
     expect(results.filter((r) => r.status === 200 && r.body.data.applied === true)).toHaveLength(1);
-    expect((await outerOf(styleNo)).composition).toBe('X/Y=60/40');
+    expect((await outerOf(styleNo)).composition).toBe(FILL);
   });
 
   it('채운 스타일은 겉감 점검의 "혼용률 비어 있음"에서 빠진다', async () => {
@@ -232,6 +235,113 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
     expect(await status()).toBe('blank');
     await data(RUN, body(styleNo));
     expect(await status()).toBeUndefined();
+  });
+
+  // ── PR-266: 약어 풀이 ──────────────────────────────────────────────
+  it('PR-266: 빈 칸 + 약어 엑셀 → 점검이 원문과 풀이값을 알려 주고, 실행하면 풀이값이 저장된다', async () => {
+    const styleNo = `PR266-EXP-${tag}`;
+    await seed(styleNo);
+    const checked = await data(CHECK, body(styleNo, fileRows(' p/sp=70/30% ')));
+    expect(checked).toMatchObject({
+      eligible: true, applied: false, incomingComposition: 'POLYESTER 70%, POLYURETHANE 30%',
+      sourceComposition: 'p/sp=70/30%', expandedComposition: 'POLYESTER 70%, POLYURETHANE 30%', expansionStatus: 'EXPANDED',
+    });
+    expect((await outerOf(styleNo)).composition ?? null).toBeNull();
+    expect(await data(RUN, body(styleNo, fileRows(' p/sp=70/30% ')))).toMatchObject({ applied: true, eligible: true });
+    expect((await outerOf(styleNo)).composition).toBe('POLYESTER 70%, POLYURETHANE 30%');
+    expect(await data(RUN, body(styleNo, fileRows('P/SP=70/30')))).toMatchObject({ applied: false, reason: 'ALREADY_FILLED_SAME' });
+  });
+
+  it('PR-266: 표기만 다른 기존 값은 이미 채워짐(기존 표기 불변), 비율이 다르면 다른 값(불변)', async () => {
+    const styleNo = `PR266-EQ-${tag}`;
+    await seed(styleNo);
+    await setComposition((await outerOf(styleNo)).id, 'POLYESTER 70, POLYURETHANE 30%');
+    const before = await snapshot();
+    for (const url of [CHECK, RUN]) {
+      expect(await data(url, body(styleNo, fileRows('P/SP=70/30%')))).toMatchObject({ applied: false, eligible: false, reason: 'ALREADY_FILLED_SAME', existingComposition: 'POLYESTER 70, POLYURETHANE 30%' });
+      expect(await data(url, body(styleNo, fileRows('P/SP=75/25%')))).toMatchObject({ applied: false, eligible: false, reason: 'CONFLICT_DIFFERENT' });
+    }
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it.each(['X/Y=60/40', 'a/b/c=50/30/20', 'P/SP=70/20', 'P/Q=70/30', 'P/SP=100'])('PR-266: 해석할 수 없는 약어 %p 는 점검·실행 모두 거부하고 DB 는 그대로다', async (value) => {
+    const styleNo = `PR266-UNR-${value.replace(/\W/g, '')}-${tag}`;
+    await seed(styleNo);
+    const before = await snapshot();
+    for (const url of [CHECK, RUN]) {
+      const res = await data(url, body(styleNo, fileRows(value)));
+      expect(res).toMatchObject({ eligible: false, applied: false, reason: 'COMPOSITION_UNRECOGNIZED', sourceComposition: value, expandedComposition: null, expansionStatus: 'UNRECOGNIZED' });
+      expect(typeof res.expansionDetail).toBe('string');
+      expect(res.incomingComposition).toBeUndefined();
+    }
+    expect(await snapshot()).toEqual(before);
+  });
+
+  // ── PR-266: 저장 경로 ──────────────────────────────────────────────
+  it('PR-266 저장: commit 새 행·기존 빈 행은 풀어 저장하고 알린다, 해석 불가는 원문 그대로, 형식만 다르면 불변, 안감 기본값 불변', async () => {
+    const styleNo = `PR266-SAVE-${tag}`;
+    const rows = (outer: string | undefined, extra: object[] = []) => [
+      { category: '겉감', itemName: `저장겉감${tag}`, consumption: 1, ...(outer === undefined ? {} : { composition: outer }) },
+      ...extra,
+    ];
+    const commit = async (bomItems: object[]) => (await post('/mapping/commit').send({ styleNo, overviewData: ov(styleNo), bomItems }).expect(201)).body.data;
+    const codes = (r: { notices: { code: string }[] }) => r.notices.map((n) => n.code).filter((c) => c.includes('COMPOSITION'));
+
+    const first = await commit(rows('P/SP=70/30%', [
+      { category: '배색', itemName: `저장배색${tag}`, consumption: 1, composition: 'P/Q=70/30' },
+      { category: '안감', itemName: `저장안감${tag}`, consumption: 1 },
+      { category: '심지', itemName: `저장심지${tag}`, consumption: 1 },
+    ]));
+    let saved = await bomRows(styleNo);
+    expect(saved.map((r) => r.composition ?? null)).toEqual(['POLYESTER 70%, POLYURETHANE 30%', 'P/Q=70/30', 'POLYESTER 100%', null]);
+    expect(codes(first)).toEqual(['COMPOSITION_ABBREVIATION_EXPANDED', 'LINING_COMPOSITION_DEFAULT']);
+    expect(first.warnings.some((w: string) => w.includes('혼용률 약어를 풀어 저장했습니다(원문: P/SP=70/30%'))).toBe(true);
+
+    // 표기만 다른 값 → 불변, 알림 없음
+    await setComposition(saved[0].id, 'polyester 70, polyurethane 30');
+    expect(codes(await commit(rows('P/SP=70/30%')))).toEqual([]);
+    expect((await outerOf(styleNo)).composition).toBe('polyester 70, polyurethane 30');
+    // 비율이 다르면 유지, 빈 값은 보존
+    expect(codes(await commit(rows('P/SP=75/25')))).toEqual(['COMPOSITION_DIFF_KEPT']);
+    await commit(rows(undefined));
+    expect((await outerOf(styleNo)).composition).toBe('polyester 70, polyurethane 30');
+    // 비어 있던 기존 행 → 풀어서 채움
+    await setComposition(saved[0].id, null);
+    expect(codes(await commit(rows('p/sp=75/25')))).toEqual(['COMPOSITION_ABBREVIATION_EXPANDED', 'COMPOSITION_FILLED']);
+    expect((await outerOf(styleNo)).composition).toBe('POLYESTER 75%, POLYURETHANE 25%');
+    // 사람이 "새 값으로 바꾸기"를 고른 행은 이전처럼 교체한다(풀이값)
+    const replaced = await post('/mapping/commit').send({ styleNo, overviewData: ov(styleNo), bomItems: rows('W 100%'), decisions: { incoming: [{ index: 0, action: 'update', overwriteComposition: true }] } }).expect(201);
+    expect(codes(replaced.body.data)).toEqual(['COMPOSITION_ABBREVIATION_EXPANDED']);
+    saved = await bomRows(styleNo);
+    expect(saved[0].composition).toBe('WOOL 100%');
+  });
+
+  it('PR-266 저장: reconcile 의 OVERWRITE·REPLACE·ADD 도 풀어 저장하고, 해석 불가는 원문 그대로다', async () => {
+    const styleNo = `PR266-REC-${tag}`;
+    await seed(styleNo);
+    const [outer, lining, wadding] = await bomRows(styleNo);
+    await setComposition(lining.id, null); // 처음 저장 때 붙은 안감 기본값을 비운다(기존 값이 있으면 유지되는 것이 규칙)
+    await setComposition(wadding.id, 'COTTON 100%');
+    const res = await post('/mapping/bom-reconcile').send({
+      styleNo,
+      actions: [
+        { type: 'OVERWRITE', bomItemId: outer.id, newItem: { itemName: outer.material.name, composition: 'P/SP=70/30' } },
+        { type: 'REPLACE', bomItemId: lining.id, newItem: { itemName: `교체안감${tag}`, composition: 'N 100%' } },
+        { type: 'OVERWRITE', bomItemId: wadding.id, newItem: { itemName: wadding.material.name, composition: 'C 100' } },
+        { type: 'ADD', newItem: { itemName: `추가A${tag}`, category: '배색', composition: 'R/N/SP=50/45/5' } },
+        { type: 'ADD', newItem: { itemName: `추가B${tag}`, category: '배색', composition: 'P/Q=70/30' } },
+      ],
+    }).expect(201);
+    const after = await bomRows(styleNo);
+    const by = (name: string) => after.find((r) => r.material.name === name)?.composition ?? null;
+    expect(after.find((r) => r.id === outer.id)!.composition).toBe('POLYESTER 70%, POLYURETHANE 30%');
+    expect(after.find((r) => r.id === lining.id)!.composition).toBe('NYLON 100%');
+    expect(after.find((r) => r.id === wadding.id)!.composition).toBe('COTTON 100%'); // 표기만 다름 → 불변
+    expect(by(`추가A${tag}`)).toBe('RAYON 50%, NYLON 45%, POLYURETHANE 5%');
+    expect(by(`추가B${tag}`)).toBe('P/Q=70/30');
+    const warnings: string[] = res.body.data.warnings;
+    expect(warnings.filter((w) => w.includes('혼용률 약어를 풀어 저장했습니다'))).toHaveLength(3);
+    expect(warnings.some((w) => w.includes('혼용률이 기존 값과 달라'))).toBe(false);
   });
 
   it('입력 형식 오류·허용하지 않는 필드는 400, 인증이 없으면 401', async () => {

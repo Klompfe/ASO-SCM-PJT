@@ -19,9 +19,11 @@ const excelLive = (): FillLiveRow[] => [
   row(13, 'INTERLINING', 'N/A', 0.21),
   row(14, 'MAIN LABEL', 'N/A', 1),
 ];
+// PR-266: 사전에 없는 약어(X/Y)는 이제 채우지 않으므로, 채울 수 있는 합성 값은 약어가 아닌 표기를 쓴다.
+const FILL = 'FIBERX 60%, FIBERY 40%';
 // 파일(파서 출력 모양): 규격 없는 칸은 빈 문자열.
 const file = (outer: Record<string, unknown> = {}) => [
-  { category: '겉감\r\nOUT-SHELL', itemName: '겉감 OUT-SHELL', spec: 'W-150', consumption: 1.37, composition: 'X/Y=60/40', ...outer },
+  { category: '겉감\r\nOUT-SHELL', itemName: '겉감 OUT-SHELL', spec: 'W-150', consumption: 1.37, composition: FILL, ...outer },
   { category: '안감\r\nLINING', itemName: '안감 LINING', spec: 'L-110', consumption: 0.83 },
   { category: 'INTERLINING', itemName: 'INTERLINING', spec: '', consumption: 0.21 },
   { category: 'INTERLINING', itemName: 'INTERLINING 2', spec: 'I-90', consumption: 0.21 },
@@ -44,7 +46,7 @@ describe('judgeOuterFabricCompositionFill (PR-264)', () => {
     ['② 엑셀 모양(구분 겉감 OUT-SHELL)', excelLive(), 11],
     ['② 구분 겉감', withTarget({ category: '겉감' }), 1],
   ])('%s: 빈 겉감 1줄 + 파일 겉감 1줄이면 채울 수 있고 값은 그대로다', (_label, liveRows, targetId) => {
-    expect(judge({ liveRows })).toMatchObject({ eligible: true, targetBomItemId: targetId, outerRowIndex: 0, incomingComposition: 'X/Y=60/40' });
+    expect(judge({ liveRows })).toMatchObject({ eligible: true, targetBomItemId: targetId, outerRowIndex: 0, incomingComposition: FILL });
   });
 
   it('③ 기존 겉감 계열 0줄·2줄 이상은 거부', () => {
@@ -65,11 +67,12 @@ describe('judgeOuterFabricCompositionFill (PR-264)', () => {
   );
 
   it('⑥ 이미 같은 값 / 다른 값: 거부하고 두 값을 알려 준다(대소문자·공백 차이는 다른 값)', () => {
-    expect(judge({ liveRows: withTarget({ composition: ' X/Y=60/40 ' }) })).toMatchObject({
+    const incomingRows = file({ composition: 'X/Y=60/40' }); // 해석할 수 없는 표기는 앞뒤 공백을 뺀 문자열 비교
+    expect(judge({ incomingRows, liveRows: withTarget({ composition: ' X/Y=60/40 ' }) })).toMatchObject({
       eligible: false, reason: 'ALREADY_FILLED_SAME', existingComposition: 'X/Y=60/40', incomingComposition: 'X/Y=60/40',
     });
     for (const composition of ['X/Y=70/30', 'x/y=60/40', 'X/Y = 60/40', 'X/Y=60/40%']) {
-      expect(judge({ liveRows: withTarget({ composition }) })).toMatchObject({ eligible: false, reason: 'CONFLICT_DIFFERENT', existingComposition: composition });
+      expect(judge({ incomingRows, liveRows: withTarget({ composition }) })).toMatchObject({ eligible: false, reason: 'CONFLICT_DIFFERENT', existingComposition: composition });
     }
   });
 

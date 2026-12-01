@@ -36,12 +36,12 @@ describe('MappingCommitService 겉감 혼용률 채우기 — 쓰기 범위 (PR-
     return { service: new MappingCommitService(dataSource), calls, sets, wheres };
   }
 
-  const payload = { styleNo: 'S1', bomItems: [{ category: '겉감', itemName: '겉감 OUT-SHELL', spec: 'W-150', consumption: 1.37, composition: ' X/Y=60/40 ' }] } as never;
+  const payload = { styleNo: 'S1', bomItems: [{ category: '겉감', itemName: '겉감 OUT-SHELL', spec: 'W-150', consumption: 1.37, composition: ' FIBERX 60%, FIBERY 40% ' }] } as never;
 
   it('사전 판정: 트랜잭션을 열지 않고 적격이어도 쓰지 않는다(DB 의 decimal 문자열 요척도 비교된다)', async () => {
     const { service, calls, sets } = build({});
     const res = await service.checkOuterFabricCompositionFill(payload);
-    expect(res).toMatchObject({ eligible: true, applied: false, targetBomItemId: 10, incomingComposition: 'X/Y=60/40' });
+    expect(res).toMatchObject({ eligible: true, applied: false, targetBomItemId: 10, incomingComposition: 'FIBERX 60%, FIBERY 40%' });
     expect(calls).toEqual(['release']);
     expect(sets).toEqual([]);
   });
@@ -49,7 +49,7 @@ describe('MappingCommitService 겉감 혼용률 채우기 — 쓰기 범위 (PR-
   it('적격 실행: SET 은 composition 하나뿐이고, 읽은 값 그대로일 때만 갱신하는 조건이 붙는다', async () => {
     const empty = build({});
     expect(await empty.service.fillOuterFabricComposition(payload)).toMatchObject({ applied: true, eligible: true, updatedBomItemId: 10 });
-    expect(empty.sets).toEqual([{ composition: 'X/Y=60/40' }]);
+    expect(empty.sets).toEqual([{ composition: 'FIBERX 60%, FIBERY 40%' }]);
     expect(empty.wheres).toEqual(['id = :id', 'composition IS NULL']);
     expect(empty.calls).toEqual(['startTransaction', 'execute', 'commit', 'release']);
 

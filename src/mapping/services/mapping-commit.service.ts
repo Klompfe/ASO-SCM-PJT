@@ -28,6 +28,7 @@ import {
   type SalesOrderBomCompareRow,
 } from '../utils/sales-order-bom-compare.util';
 import { cleanComposition, resolveCompositionUpdate } from '../utils/composition-update.util';
+import { compositionForStorage } from '../utils/composition-abbreviation.util';
 import {
   ORDER_OVERVIEW_FIELDS,
   ORDER_OVERVIEW_FIELD_LABELS,
@@ -68,7 +69,9 @@ export type CommitNoticeCode =
   // PR-235: 저장 전 비교 화면에서 "삭제"로 고른 기존 BOM 행을 실제로 지웠다는 알림.
   | 'BOM_ITEM_DELETED'
   // PR-249: 기존 스타일의 오더개요 값이 달라 기존 값을 유지했다(비교 화면에서 항목별로 "새 값 사용"을 골라야 교체).
-  | 'ORDER_OVERVIEW_DIFF_KEPT';
+  | 'ORDER_OVERVIEW_DIFF_KEPT'
+  // PR-266: 혼용률 약어를 풀어 저장했다(정보성, 원문을 함께 알린다).
+  | 'COMPOSITION_ABBREVIATION_EXPANDED';
 
 export interface CommitNotice {
   type: CommitNoticeType;
@@ -97,6 +100,13 @@ export interface CommitOptions {
   // 스타일·BOM 병합이 끝난 뒤, 같은 트랜잭션 안에서 실행된다(예: 승인 대기 계약 생성/갱신). 실패하면 전체 롤백.
   afterMerge?: (manager: EntityManager) => Promise<void>;
 }
+
+// PR-266: 약어를 풀어 저장한 행의 알림(비교·저장 규칙은 바꾸지 않는다).
+const compositionExpandedNotice = (itemName: string, source: string, saved: string): CommitNotice => ({
+  type: 'AUTO_APPLIED',
+  code: 'COMPOSITION_ABBREVIATION_EXPANDED',
+  message: `${itemName} 혼용률 약어를 풀어 저장했습니다(원문: ${source} → ${saved})`,
+});
 
 // BOM 자재 병합 키를 만들 때 빈 값을 기존 저장 관례(빈 값→'N/A')와 동일하게 정규화한다
 // — 그래야 예전에 'N/A'로 저장된 행과 이번에 값을 안 보낸 행이 같은 자재로 매칭된다.
@@ -377,7 +387,10 @@ export class MappingCommitService {
 
         // PR-100: 안감(조바)류인데 혼용률이 비어있으면 기본값을 채운다 — 조용히
         // 채우지 않고 warnings에 남겨 사용자가 알 수 있게 한다.
-        let composition = cleanComposition(item.composition);
+        // PR-266: 정리(trim·빈 값→null) 뒤에 약어를 푼다. 풀 수 없으면 원문 그대로 저장한다(저장을 막지 않는다).
+        const stored = compositionForStorage(cleanComposition(item.composition));
+        let composition = stored.value;
+        if (stored.expandedFrom) notices.push(compositionExpandedNotice(item.itemName, stored.expandedFrom, composition as string));
         if (!composition && isLiningItem(item.category, item.itemName)) {
           composition = LINING_DEFAULT_COMPOSITION;
           notices.push({
@@ -656,9 +669,12 @@ export class MappingCommitService {
         // PR-248: 엑셀 reconcile 의 OVERWRITE/REPLACE 도 PR-246 규칙을 따른다 — 기존 혼용률이 비어 있으면 채우고,
         // 같으면 그대로, 다르면 유지(엑셀이 조용히 바꾸지 않음), 들어온 값이 비면 기존 값을 지우지 않는다.
         if (newItem.composition !== undefined) {
-          const comp = resolveCompositionUpdate(bomItem.composition, newItem.composition, false);
-          if (comp.changed) bomItem.composition = comp.value as string;
-          else if (comp.keptDifferent) {
+          const incoming = compositionForStorage(newItem.composition);
+          const comp = resolveCompositionUpdate(bomItem.composition, incoming.value, false);
+          if (comp.changed) {
+            bomItem.composition = comp.value as string;
+            if (incoming.expandedFrom) warnings.push(compositionExpandedNotice(newItem.itemName, incoming.expandedFrom, comp.value as string).message);
+          } else if (comp.keptDifferent) {
             warnings.push(`${newItem.itemName} 혼용률이 기존 값과 달라 기존 값을 유지했습니다.`);
           }
         }
@@ -687,7 +703,11 @@ export class MappingCommitService {
           const newItem = action.newItem!;
           const material = await findOrCreateMaterial(newItem.itemName);
           // PR-258: 행 생성은 공용 루틴(createBomRowFromNewItem)으로 뺐다 — 동작은 이전과 같고, 겉감 보충도 같은 루틴을 쓴다.
-          const saved = await this.createBomRowFromNewItem(queryRunner.manager, bom, material, newItem, hasTotalQty, totalQty);
+          // PR-266: 약어는 reconcile 의 호출 지점에서 푼다 — createBomRowFromNewItem 은 겉감 보충(PR-258)과 함께 써서 바꾸지 않는다.
+          const expanded = compositionForStorage(newItem.composition);
+          if (expanded.expandedFrom) warnings.push(compositionExpandedNotice(newItem.itemName, expanded.expandedFrom, expanded.value as string).message);
+          const rowInput: CommitBomItemDto = expanded.expandedFrom ? { ...newItem, composition: expanded.value as string } : newItem;
+          const saved = await this.createBomRowFromNewItem(queryRunner.manager, bom, material, rowInput, hasTotalQty, totalQty);
           items.push(saved);
           this.logger.log(`BomItem #${saved.id} 추가(엑셀 기준): ${newItem.itemName}`);
           applied.added++;
@@ -977,13 +997,16 @@ export class MappingCommitService {
     // PR-246: 혼용률 — 비어 있음→채움 / 같음→변화 없음 / 다름→기존 값 유지(사람이 "새 값으로
     // 바꾸기"를 눌러 overwriteComposition=true를 보낸 행만 교체) / 들어온 값이 비어 있음→기존 값을
     // 지우지 않음. 화면이 틀려도 이 규칙은 서버가 강제한다.
+    const incoming = compositionForStorage(item.composition);
     const comp = skipComposition
       ? resolveCompositionUpdate(existingBomItem.composition, null, false)
-      : resolveCompositionUpdate(existingBomItem.composition, item.composition, overwriteComposition);
+      : resolveCompositionUpdate(existingBomItem.composition, incoming.value, overwriteComposition);
     if (comp.changed) {
       const wasEmpty = comp.status === 'fillEmpty';
       existingBomItem.composition = comp.value as string;
       needsSave = true;
+      // 실제로 저장하는 경우에만 "풀어 저장했다"고 알린다(유지한 경우에는 알리지 않는다).
+      if (incoming.expandedFrom) notices.push(compositionExpandedNotice(item.itemName, incoming.expandedFrom, comp.value as string));
       if (wasEmpty) {
         notices.push({
           type: 'AUTO_APPLIED',

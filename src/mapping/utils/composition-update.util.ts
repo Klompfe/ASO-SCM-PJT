@@ -1,6 +1,9 @@
+import { compositionsEquivalent } from './composition-abbreviation.util';
+
 // PR-246: 혼용률(BomItem.composition) 재저장 규칙 — 순수 함수(DB 접근 없음).
 // 저장 시(mapping-commit.service.ts commit())와 저장 전 비교(compare)가 같은 판정을 쓰도록 한 곳에 둔다.
-// 값은 입력·인식된 문자열 그대로 비교·저장한다(대소문자 변환·번역·정규화 없음, 앞뒤 공백 제거만).
+// 비교 화면의 상태(classifyCompositionStatus)는 문자열 그대로 비교한다(앞뒤 공백 제거만).
+// PR-266: 저장 판정(resolveCompositionUpdate)에서만, 덮어쓰기 확인이 없을 때 표기만 다른 값은 "같음"으로 본다. 약어 풀이는 호출 측이 한다.
 
 export type CompositionStatus = 'same' | 'fillEmpty' | 'differs' | 'incomingEmpty';
 
@@ -35,6 +38,8 @@ export function resolveCompositionUpdate(existing: unknown, incoming: unknown, o
   const inc = cleanComposition(incoming);
   if (status === 'fillEmpty') return { status, value: inc, changed: true, keptDifferent: false };
   if (status === 'differs') {
+    // PR-266: 소재와 비율이 확실히 같으면 "다름" 알림 없이 불변. 사람이 "새 값으로 바꾸기"를 누른 경우(overwrite)는 그대로 교체한다.
+    if (!overwrite && compositionsEquivalent(ex, inc)) return { status: 'same', value: ex, changed: false, keptDifferent: false };
     return overwrite
       ? { status, value: inc, changed: true, keptDifferent: false }
       : { status, value: ex, changed: false, keptDifferent: true };
