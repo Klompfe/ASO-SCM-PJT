@@ -55,7 +55,7 @@ describe('expandCompositionAbbreviation (PR-266)', () => {
     ['P/SP=70/20', 'SUM_NOT_100'],
     ['P/SP=70/40', 'SUM_NOT_100'],
     ['P/SP=70/29.98', 'SUM_NOT_100'],
-    ['P 98', 'SUM_NOT_100'],
+    ['P 73', 'SUM_NOT_100'],
     ['P/P=50/50', 'DUPLICATE_CODE'],
     ['P/SP=100/0', 'NON_POSITIVE'],
     ['P/SP=105/-5', 'NON_POSITIVE'],
@@ -123,6 +123,131 @@ describe('긴 적대적 입력에서도 바로 끝난다(PR-266 — 정규식 �
     parseCompositionFibers(input);
     compositionsEquivalent(input, 'POLYESTER 100%');
     expect(Date.now() - started).toBeLessThan(200);
+  });
+});
+
+// PR-266 보강: 위 500자 시험은 길이의 제곱으로 느려지는 결함을 놓쳤다. 더 긴 입력으로 시간 상한을 고정한다.
+describe('긴 입력의 처리 시간은 길이에 비례한다(PR-266 보강)', () => {
+  const make = (pre: string, unit: string, suf: string, length: number) =>
+    pre + unit.repeat(Math.ceil(length / unit.length)).slice(0, length - pre.length - suf.length) + suf;
+  const runAll = (s: string) => {
+    expandCompositionAbbreviation(s);
+    parseCompositionFibers(s);
+    compositionsEquivalent(s, 'POLYESTER 100%');
+    compositionsEquivalent(s, s);
+    looksLikeAbbreviation(s);
+  };
+  // 예열 1회 뒤 3회 중 가장 빠른 값(일시적인 GC 지연을 뺀다).
+  const fastest = (s: string) => {
+    runAll(s);
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const started = process.hrtime.bigint();
+      runAll(s);
+      best = Math.min(best, Number(process.hrtime.bigint() - started) / 1e6);
+    }
+    return best;
+  };
+
+  const CASES: [string, string, string, string][] = [
+    ['이름·숫자 뒤 긴 공백(알려진 반례)', 'A 1', ' ', '!'],
+    ['이름·숫자 뒤 긴 탭', 'A 1', '\t', '!'],
+    ['이름·숫자 뒤 긴 줄바꿈', 'A 1', '\n', '한'],
+    ['% 뒤 긴 공백', 'A 1%', ' ', '!'],
+    ['이름 뒤 긴 공백', 'A', ' ', '!'],
+    ['이름 모양 반복', 'A', 'A ', '!'],
+    ['점 이름 반복', 'A', '. ', '!'],
+    ['코드 뒤 긴 공백', 'P', ' ', '!'],
+    ['코드 쌍 반복', '', 'P/SP/', '!'],
+    ['비율 구간 반복', 'P/SP=', '1 / ', '!'],
+    ['% 구간 반복', 'P/SP=', '1 % /', '!'],
+    ['긴 숫자열', '', '1', '!'],
+    ['짧은 토막 반복', 'A', 'A1', ' 1'],
+    ['쉼표 항목 반복', '', 'A 1,', '!'],
+  ];
+
+  it.each(CASES)('5,000자: %s', (_label, pre, unit, suf) => {
+    // 고친 코드는 1ms 안팎이다. 느린 CI 를 감안한 상한 15ms — 고치기 전의 반례는 25ms 이상 걸렸다.
+    expect(fastest(make(pre, unit, suf, 5000))).toBeLessThan(15);
+  });
+
+  it.each(CASES)('20,000자: %s', (_label, pre, unit, suf) => {
+    // 길이 4배. 비례하면 수 ms, 제곱이면 400ms 이상이라 장비 속도와 상관없이 갈린다.
+    expect(fastest(make(pre, unit, suf, 20000))).toBeLessThan(80);
+  });
+
+  it('구조 검사: 선택 문자 양옆에 공백 반복을 나란히 두지 않는다', () => {
+    const source = fs.readFileSync(path.resolve(__dirname, 'composition-abbreviation.util.ts'), 'utf8');
+    const code = source.replace(/^\s*\/\/.*$/gm, '');
+    expect(code).not.toMatch(/\\s\*.\?\\s\*/);
+  });
+});
+
+// PR-266 보강: 정규식을 고쳐도 해석 결과는 같아야 한다 — 고치기 전 정규식과 대조한다(짧은 입력에서만 실행).
+describe('긴 표기 해석 결과는 정규식 수정 전후가 같다(PR-266 보강)', () => {
+  const BEFORE = /^\s*([A-Za-z](?:[A-Za-z .-]*[A-Za-z.])?)\s+(\d+(?:\.\d+)?)\s*%?\s*$/;
+  const before = (value: string): [string, number][] | null => {
+    const m = BEFORE.exec(value);
+    if (!m || !(Number(m[2]) > 0)) return null;
+    return [[m[1].replace(/\s+/g, ' ').trim().toUpperCase(), Number(m[2])]];
+  };
+  const after = (value: string) => {
+    const parsed = parseCompositionFibers(value);
+    return parsed ? [...parsed] : null;
+  };
+
+  it.each([
+    ['COTTON 100', 'COTTON', 100],
+    ['COTTON 100%', 'COTTON', 100],
+    ['COTTON 100 %', 'COTTON', 100],
+    ['COTTON 100%   ', 'COTTON', 100],
+    ['COTTON 100   ', 'COTTON', 100],
+    ['COTTON 100 %   ', 'COTTON', 100],
+    ['   COTTON    100   %', 'COTTON', 100],
+    ['COTTON\t100\t%\t', 'COTTON', 100],
+    ['COTTON 100\n', 'COTTON', 100],
+    ['recycled  polyester 62.5%', 'RECYCLED POLYESTER', 62.5],
+    ['T. FIBER-X 7 %', 'T. FIBER-X', 7],
+    ['A 1', 'A', 1],
+  ])('일치: %p', (value, name, amount) => {
+    expect(after(value)).toEqual([[name, amount]]);
+    expect(after(value)).toEqual(before(value));
+  });
+
+  it.each([
+    'COTTON100%', 'COTTON 100%%', 'COTTON 100 % %', 'COTTON % 100', 'COTTON 100 %!', 'COTTON 100 !', 'COTTON 100 x', '100% COTTON',
+    'COTTON', 'COTTON %', 'COTTON 100.%', 'COTTON .5%', 'COTTON -5%', 'COTTON 1 0', '면 100%', 'COTTON- 100%', 'COTTON 0%',
+  ])('불일치: %p', (value) => {
+    expect(after(value)).toBeNull();
+    expect(after(value)).toEqual(before(value));
+  });
+});
+
+describe('풀이 결과 길이 상한(PR-266 보강)', () => {
+  // "POLYESTER 99.99" + 1 을 k 개 + "%" = 16 + k 자. 합계는 100 ±0.01 안이다.
+  const single = (k: number) => `P=99.99${'1'.repeat(k)}`;
+
+  it('500자 이하는 풀고, 501자부터는 풀지 않는다', () => {
+    const at500 = expand(single(484));
+    expect(at500.status).toBe('EXPANDED');
+    expect((at500.value as string).length).toBe(500);
+    expect(expand(single(485))).toEqual({ status: 'UNRECOGNIZED', reason: 'TOO_LONG' });
+  });
+
+  it('보통의 6코드 값은 풀린다', () => {
+    const six = expand('SP/P/R/N/C/A=10/10/20/20/20/20');
+    expect(six.status).toBe('EXPANDED');
+    expect((six.value as string).length).toBeLessThan(100);
+  });
+
+  it('입력이 500자 이내라도 풀이 결과가 넘으면: 풀지 않고, 저장 경로에서는 원문 그대로, 같은 값 판정은 문자열 비교', () => {
+    const head = 'SP/P/R/N/C/A=10/10/20/20/20/20.';
+    const input = `${head}${'0'.repeat(500 - head.length - 1)}1`;
+    expect(input).toHaveLength(500);
+    expect(expand(input)).toEqual({ status: 'UNRECOGNIZED', reason: 'TOO_LONG' });
+    expect(compositionForStorage(input)).toEqual({ value: input });
+    expect(compositionsEquivalent(input, input)).toBe(true);
+    expect(compositionsEquivalent(input, 'POLYURETHANE 10%, POLYESTER 10%, RAYON 20%, NYLON 20%, COTTON 20%, ACRYLIC 20%')).toBe(false);
   });
 });
 

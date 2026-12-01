@@ -1,3 +1,5 @@
+import { COMPOSITION_MAX_LENGTH_VISION } from '../../sales-orders/utils/vision-guardrails.util';
+
 // PR-266: 혼용률 약어 풀이(`P/SP=70/30%` → `POLYESTER 70%, POLYURETHANE 30%`) — 순수 함수(DB·시간·부수효과 없음).
 // PR-246 의 "저장은 원문 그대로" 규칙을 사용자 결정으로 바꾼다. 확실히 풀 수 있을 때만 풀고, 애매하면 풀지 않는다(추측 금지).
 
@@ -14,7 +16,7 @@ export const COMPOSITION_ABBREVIATIONS: Readonly<Record<string, string>> = Objec
 });
 
 export type CompositionExpansionStatus = 'EXPANDED' | 'NOT_ABBREVIATION' | 'UNRECOGNIZED';
-export type CompositionExpansionReason = 'UNKNOWN_CODE' | 'COUNT_MISMATCH' | 'SUM_NOT_100' | 'DUPLICATE_CODE' | 'NON_POSITIVE' | 'OTHER';
+export type CompositionExpansionReason = 'UNKNOWN_CODE' | 'COUNT_MISMATCH' | 'SUM_NOT_100' | 'DUPLICATE_CODE' | 'NON_POSITIVE' | 'TOO_LONG' | 'OTHER';
 
 export interface CompositionExpansion {
   status: CompositionExpansionStatus;
@@ -83,7 +85,10 @@ export function expandCompositionAbbreviation(raw: unknown): CompositionExpansio
   if (Math.abs(sum - 100) > SUM_TOLERANCE + 1e-9) return unrecognized('SUM_NOT_100');
 
   // 입력 순서를 그대로 둔다(정렬하지 않는다).
-  return { status: 'EXPANDED', value: codes.map((c, i) => `${COMPOSITION_ABBREVIATIONS[c]} ${formatNumber(numbers[i])}%`).join(', ') };
+  const expanded = codes.map((c, i) => `${COMPOSITION_ABBREVIATIONS[c]} ${formatNumber(numbers[i])}%`).join(', ');
+  // 풀이 결과가 API 의 혼용률 길이 상한을 넘으면 풀지 않는다 — 저장한 값을 다시 보냈을 때 400 이 되는 값을 만들지 않는다.
+  if (expanded.length > COMPOSITION_MAX_LENGTH_VISION) return unrecognized('TOO_LONG');
+  return { status: 'EXPANDED', value: expanded };
 }
 
 // 긴 표기("NAME n%" 를 쉼표로 이은 것, % 는 생략 가능) → 섬유명→퍼센트. 하나라도 해석하지 못하면 null.
@@ -91,7 +96,9 @@ export function parseCompositionFibers(value: unknown): Map<string, number> | nu
   if (typeof value !== 'string' || value.trim() === '') return null;
   const out = new Map<string, number>();
   for (const part of value.split(',')) {
-    const m = /^\s*([A-Za-z](?:[A-Za-z .-]*[A-Za-z.])?)\s+(\d+(?:\.\d+)?)\s*%?\s*$/.exec(part);
+    // 끝의 공백은 '%' 가 있을 때만 두 번으로 나뉜다 — "\s*%?\s*" 로 쓰면 '%' 가 없을 때 같은 공백을 두 반복이 나눠 맞아
+    // 길이의 제곱으로 느려진다(시간 상한 테스트가 고정한다).
+    const m = /^\s*([A-Za-z](?:[A-Za-z .-]*[A-Za-z.])?)\s+(\d+(?:\.\d+)?)\s*(?:%\s*)?$/.exec(part);
     if (!m) return null;
     const name = m[1].replace(/\s+/g, ' ').trim().toUpperCase();
     const amount = Number(m[2]);
