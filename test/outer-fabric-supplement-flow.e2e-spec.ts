@@ -235,6 +235,51 @@ describe('겉감 행 보충 API (PR-258)', () => {
     expect(await status()).toBeUndefined();
   });
 
+  // PR-267: 보충도 PR-266 과 같은 약어 풀이를 적용한다. 저장 값은 GET /boms 로 확인한다.
+  const outerComposition = async (styleNo: string) =>
+    (await get(`/boms?styleNo=${styleNo}`).expect(200)).body.data.items.find((i: any) => i.category.includes('OUT-SHELL')).composition ?? null;
+
+  it.each([
+    ['ABBR', 'P/SP=70/30%', 'POLYESTER 70%, POLYURETHANE 30%'],
+    ['ONE', 'P = 100%', 'POLYESTER 100%'],
+    ['UNKNOWN', 'P/Q=70/30', 'P/Q=70/30'],
+    ['SUM', 'P/SP=70/20', 'P/SP=70/20'],
+    ['LONGFORM', 'POLYESTER 70%, POLYURETHANE 30%', 'POLYESTER 70%, POLYURETHANE 30%'],
+  ])('PR-267 보충(%s): 엑셀 혼용률 %p → GET /boms 값 %p', async (label, excel, expected) => {
+    const styleNo = `PR267-${label}-${tag}`;
+    await seed(styleNo);
+    const before = await counts();
+    const checked = await post('/mapping/outer-fabric-supplement/check').send(input(styleNo, { composition: excel })).expect(200);
+    expect(checked.body.data).toMatchObject({ eligible: true, applied: false });
+    expect(await counts()).toEqual(before); // 점검은 읽기 전용
+    const ran = await post('/mapping/outer-fabric-supplement').send(input(styleNo, { composition: excel })).expect(200);
+    expect(ran.body.data).toMatchObject({ applied: true, eligible: true });
+    expect(await outerComposition(styleNo)).toBe(expected);
+  });
+
+  it('PR-267 보충: 풀이 결과가 500자를 넘으면 원문 그대로 저장하고 보충은 성공한다', async () => {
+    const styleNo = `PR267-TOOLONG-${tag}`;
+    await seed(styleNo);
+    const head = 'SP/P/R/N/C/A=10/10/20/20/20/20.';
+    const excel = `${head}${'0'.repeat(500 - head.length - 1)}1`; // 입력은 500자(요청 검증 통과), 풀이 결과는 그보다 길다
+    const ran = await post('/mapping/outer-fabric-supplement').send(input(styleNo, { composition: excel })).expect(200);
+    expect(ran.body.data.applied).toBe(true);
+    expect(await outerComposition(styleNo)).toBe(excel);
+  });
+
+  it('PR-267 보충: 약어 값의 저장 결과가 bom-reconcile ADD 와 같고, 혼용률까지 채워진 스타일은 겉감 점검 목록에서 빠진다', async () => {
+    const viaSupp = `PR267-EQ1-${tag}`;
+    const viaRec = `PR267-EQ2-${tag}`;
+    await seed(viaSupp);
+    await seed(viaRec);
+    await post('/mapping/outer-fabric-supplement').send(input(viaSupp, { composition: 'P/SP=70/30' })).expect(200);
+    await post('/mapping/bom-reconcile').send({ styleNo: viaRec, actions: [{ type: 'ADD', newItem: shellRow({ composition: 'P/SP=70/30' }) }] }).expect(201);
+    expect(await outerComposition(viaSupp)).toBe('POLYESTER 70%, POLYURETHANE 30%');
+    expect(await outerComposition(viaSupp)).toBe(await outerComposition(viaRec));
+    const audit = (await get(`/boms/outer-fabric-audit?q=${viaSupp}`).expect(200)).body.data.items;
+    expect(audit.find((i: any) => i.styleNo === viaSupp)).toBeUndefined();
+  });
+
   it('입력 형식 오류는 400, 인증이 없으면 401', async () => {
     await post('/mapping/outer-fabric-supplement').send({ styleNo: 'X' }).expect(400);
     await post('/mapping/outer-fabric-supplement/check').send({ bomItems: [] }).expect(400);

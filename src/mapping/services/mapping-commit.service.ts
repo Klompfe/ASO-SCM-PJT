@@ -836,8 +836,9 @@ export class MappingCommitService {
       const material = await this.findOrCreateMaterialNormalized(manager, row);
       const totalQty = Number(style.overview?.totalQty);
       const hasTotalQty = Number.isFinite(totalQty) && totalQty > 0;
-      // 혼용률은 PR-246 규칙의 정규화(앞뒤 공백 제거, 빈 값은 null)만 거쳐 저장한다.
-      const newItem: CommitBomItemDto = { ...row, composition: cleanComposition(row.composition) ?? undefined };
+      // PR-267: 다른 저장 경로(PR-266)와 같은 규칙 — 정리(앞뒤 공백 제거, 빈 값은 null) 뒤에 약어를 푼다. 풀 수 없으면 원문 그대로
+      // 저장한다(보충을 막지 않는다). 응답에는 알림 필드가 없어 따로 알리지 않는다.
+      const newItem: CommitBomItemDto = { ...row, composition: compositionForStorage(cleanComposition(row.composition)).value ?? undefined };
       const saved = await this.createBomRowFromNewItem(manager, bom, material.item, newItem, hasTotalQty, totalQty);
       await queryRunner.commitTransaction();
       this.logger.log(`겉감 보충: BomItem #${saved.id} 추가(스타일 BOM #${lockedBomId ?? bom.id})`);
