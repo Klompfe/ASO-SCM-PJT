@@ -34,6 +34,8 @@ export interface FillLiveRow {
   spec: string | null;
   consumption: number | null;
   composition: string | null;
+  // PR-269: 다중 줄 경로의 색상 짝짓기에만 쓴다(1줄 경로는 읽지 않는다).
+  colorCode?: string | null;
 }
 
 export interface FillJudgeInput {
@@ -43,6 +45,10 @@ export interface FillJudgeInput {
   liveRows: FillLiveRow[] | null;
   incomingRows: unknown;
 }
+
+// PR-269: 다중 줄 경로(outer-fabric-composition-fill-multi.util.ts)에서만 나오는 사유. 위의 목록(프런트 FILL_KNOWN_REASONS 와 대조되는 1줄 경로의
+// 12종)에는 넣지 않는다 — 구화면은 이 코드를 모르므로 "확인 필요"로 처리하고 실행하지 않는다.
+export type OuterFabricMultiFillReason = 'OUTER_ROWS_TOO_MANY' | 'OUTER_ROW_COUNT_MISMATCH' | 'OUTER_COLOR_NO_MATCH' | 'OUTER_COLOR_AMBIGUOUS';
 
 export type FillValueCheck = 'match' | 'mismatch' | 'notCompared';
 
@@ -56,11 +62,41 @@ export interface FillInfo {
   outerConsumption: FillValueCheck;
   comparableOtherRows: number; // 겉감이 아닌 기존 행 중 식별에 쓸 수 있는 값이 있는 행 수
   matchedOtherRows: number; // 그중 파일의 겉감 아닌 행과 (규격, 요척)이 1:1 로 대응한 행 수
+  // PR-269(다중 줄 경로에서 짝별 가드 단계까지 간 경우에만): 짝별 규격·요척 비교 결과. outerSpec·outerConsumption 은 짝 전체의 요약이다
+  // (하나라도 다르면 mismatch, 전부 같으면 match, 그 밖에는 notCompared).
+  pairChecks?: { bomItemId: number; incomingIndex: number; spec: FillValueCheck; consumption: FillValueCheck }[];
+}
+
+// PR-269: 다중 줄 경로의 줄별 결과(응답에 추가되는 필드). 1줄 경로 응답에는 없다.
+export type FillMultiRowStatus = 'fill' | 'NO_INCOMING_COMPOSITION' | 'COMPOSITION_UNRECOGNIZED' | 'ALREADY_FILLED_SAME' | 'CONFLICT_DIFFERENT';
+export interface FillMultiRow {
+  bomItemId: number;
+  incomingIndex: number; // 입력 행 목록에서 엑셀 겉감 줄의 인덱스
+  existingColor: string | null;
+  incomingColor: string | null;
+  matchBasis: 'exact' | 'abbr'; // 색상 짝의 근거(전체 이름 일치 / 약자)
+  status: FillMultiRowStatus;
+  specCheck: FillValueCheck;
+  consumptionCheck: FillValueCheck;
+  existingComposition?: string; // ALREADY_FILLED_SAME · CONFLICT_DIFFERENT
+  sourceComposition?: string; // 엑셀 원문(앞뒤 공백 제거)
+  expandedComposition?: string | null; // 약어 풀이 결과(약어가 아니면 null)
+  expansionStatus?: CompositionExpansionStatus;
+  expansionDetail?: CompositionExpansionReason;
+  incomingComposition?: string; // 채울 값(status==='fill') 또는 비교용 값
+}
+export interface FillMultiSummary {
+  existingCount: number;
+  incomingCount: number;
+  fillCount?: number;
+  // 색상 짝짓기 단계에서 막힌 경우에만(원인 확인용).
+  existingColors?: { bomItemId: number; color: string | null }[];
+  incomingColors?: { index: number; color: string | null }[];
 }
 
 export interface FillJudgement {
   eligible: boolean;
-  reason?: OuterFabricCompositionFillReason;
+  reason?: OuterFabricCompositionFillReason | OuterFabricMultiFillReason;
   message: string;
   outerRowIndex?: number; // 입력 행 목록에서 겉감 행의 인덱스
   targetBomItemId?: number; // 기존 겉감 행(1줄로 확정된 경우)
@@ -71,10 +107,15 @@ export interface FillJudgement {
   expandedComposition?: string | null;
   expansionStatus?: CompositionExpansionStatus;
   expansionDetail?: CompositionExpansionReason;
+  // PR-269(추가 필드, 다중 줄 경로에서만): 이 값이 'multi' 이면 targetBomItemId·outerRowIndex·incomingComposition 은 최상위에 없고 rows 에 있다
+  // (구화면이 한 칸 채우기로 오해하지 못하게 일부러 비운다).
+  matchMode?: 'multi';
+  multi?: FillMultiSummary;
+  rows?: FillMultiRow[];
   info: FillInfo;
 }
 
-export const COMPOSITION_FILL_MESSAGES: Record<OuterFabricCompositionFillReason | 'ELIGIBLE', string> = {
+export const COMPOSITION_FILL_MESSAGES: Record<OuterFabricCompositionFillReason | OuterFabricMultiFillReason | 'ELIGIBLE', string> = {
   ELIGIBLE: '비어 있는 겉감 혼용률 1칸을 채울 수 있습니다(다른 값은 바뀌지 않음).',
   INVALID_INPUT: '입력을 해석할 수 없어 채우지 않았습니다.',
   NOT_REGISTERED: '등록되지 않은 스타일이라 채우지 않았습니다.',
@@ -88,6 +129,10 @@ export const COMPOSITION_FILL_MESSAGES: Record<OuterFabricCompositionFillReason 
   CONFLICT_DIFFERENT: '이미 다른 혼용률이 입력되어 있어 기존 값을 유지했습니다.',
   COMPOSITION_UNRECOGNIZED: '혼용률 약어를 해석할 수 없어 채우지 않았습니다(사전에 없는 약어이거나 합계가 100이 아닐 수 있음). 직접 확인해 주세요.',
   CHANGED_DURING_RUN: '확인하는 사이에 값이 바뀌어 채우지 않았습니다. 다시 점검해 주세요.',
+  OUTER_ROWS_TOO_MANY: '겉감 계열 행이 9줄 이상이라 채우지 않았습니다(색상별 줄 짝짓기는 8줄까지만 지원).',
+  OUTER_ROW_COUNT_MISMATCH: '기존 겉감 계열 행 수와 이번 파일의 겉감 행 수가 달라 채우지 않았습니다.',
+  OUTER_COLOR_NO_MATCH: '겉감 줄을 색상으로 짝지을 수 없어 채우지 않았습니다(색상 표기가 다르거나 색상이 비어 있을 수 있음). 직접 확인해 주세요.',
+  OUTER_COLOR_AMBIGUOUS: '겉감 줄의 색상 짝이 하나로 정해지지 않아 채우지 않았습니다(같은 색이 겹치거나 약자가 여러 색에 맞음). 직접 확인해 주세요.',
 };
 
 const EMPTY_INFO: FillInfo = {
@@ -95,23 +140,23 @@ const EMPTY_INFO: FillInfo = {
   outerSpec: 'notCompared', outerConsumption: 'notCompared', comparableOtherRows: 0, matchedOtherRows: 0,
 };
 
-type IncomingRow = { itemName?: unknown; category?: unknown; spec?: unknown; consumption?: unknown; composition?: unknown };
+export type IncomingRow = { itemName?: unknown; category?: unknown; spec?: unknown; consumption?: unknown; composition?: unknown; colorOf?: unknown; colorCode?: unknown };
 
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
 // 규격: 앞뒤 공백만 정리한다(대소문자·내부 공백·기호 변환 없음). 빈 값·'N/A'·'-' 같은 자리표시자는 "값 없음"(근거로 쓰지 않는다).
-const specValue = (v: unknown): string | null => checkComposition(v, null).composition;
+export const specValue = (v: unknown): string | null => checkComposition(v, null).composition;
 
 // 요척: 유한한 양수만 값으로 본다(0 은 "못 읽음"). DB 의 decimal 은 문자열로 올 수 있어 호출 측이 숫자로 바꿔 넘긴다.
-const consumptionValue = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+export const consumptionValue = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
 
-function compare<T>(a: T | null, b: T | null): FillValueCheck {
+export function compare<T>(a: T | null, b: T | null): FillValueCheck {
   if (a == null || b == null) return 'notCompared';
   return a === b ? 'match' : 'mismatch';
 }
 
 // 겉감이 아닌 행의 식별 값. 규격이 없고 요척이 1(낱개)이거나 둘 다 없으면 어느 스타일에나 흔해 근거로 쓰지 않는다(null).
-function otherSignature(spec: unknown, consumption: unknown): string | null {
+export function otherSignature(spec: unknown, consumption: unknown): string | null {
   const s = specValue(spec);
   const c = consumptionValue(consumption);
   if (s == null && (c == null || c === 1)) return null;

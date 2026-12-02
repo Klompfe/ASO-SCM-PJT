@@ -200,9 +200,12 @@ describe('겉감 혼용률 채우기 API (PR-264)', () => {
       [body(`PR264-NEVER-${tag}`), 'NOT_REGISTERED'],
       [body(stub), 'NO_BOM'],
       [body(none), 'NO_OUTER_FABRIC_ROW'],
-      [body(two), 'MULTIPLE_OUTER_FABRIC_ROWS'],
+      // PR-269: 기존 겉감 2줄은 이제 색상 짝짓기 경로로 넘어간다. 이 요청은 파일 겉감이 1줄뿐이라 줄 수 불일치로 거부된다(여전히 쓰지 않음).
+      // MULTIPLE_OUTER_FABRIC_ROWS 자체는 판정 함수 단위 테스트(outer-fabric-composition-fill.util.spec.ts)가 계속 확인한다.
+      [body(two), 'OUTER_ROW_COUNT_MISMATCH'],
       [body(full, fileRows().slice(1)), 'INCOMING_OUTER_FABRIC_NOT_ONE'],
-      [body(full, [...fileRows(), fileRows()[0]]), 'INCOMING_OUTER_FABRIC_NOT_ONE'],
+      // PR-269: 파일 겉감이 2줄 이상이면(기존 1줄) 새 경로의 줄 수 불일치로 거부된다. 파일 겉감 0줄은 위 사례처럼 그대로 INCOMING_OUTER_FABRIC_NOT_ONE.
+      [body(full, [...fileRows(), fileRows()[0]]), 'OUTER_ROW_COUNT_MISMATCH'],
       [body(full, fileRows('  -  ')), 'NO_INCOMING_COMPOSITION'],
       [body(full, fileRows(null)), 'NO_INCOMING_COMPOSITION'],
       [body(full, fileRows(null, { composition: '' })), 'NO_INCOMING_COMPOSITION'],

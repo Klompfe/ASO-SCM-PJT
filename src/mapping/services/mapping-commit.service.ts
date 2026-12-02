@@ -42,12 +42,11 @@ import { normalizeForFuzzyMatch } from '../../boms/utils/bom-name-normalize.util
 import { findOuterFabricPair } from '../utils/outer-fabric-pair.util';
 import { judgeOuterFabricSupplement, type SupplementJudgement } from '../utils/outer-fabric-supplement.util';
 import { isOuterFabricCategory } from '../../sales-orders/utils/vision-guardrails.util';
-import {
-  judgeOuterFabricCompositionFill,
-  COMPOSITION_FILL_MESSAGES,
+import { COMPOSITION_FILL_MESSAGES,
   type FillJudgement,
   type FillLiveRow,
 } from '../utils/outer-fabric-composition-fill.util';
+import { judgeOuterFabricCompositionFillWithMulti } from '../utils/outer-fabric-composition-fill-multi.util';
 
 // PR-132: commit()이 사용자에게 알려야 하는 두 종류의 사실을 문자열 패턴이 아니라 구조로 구분한다.
 // - NEEDS_REVIEW: 병합 중 "자동 반영을 보류"했다 → 사용자가 확인하고 필요하면 수동으로 고쳐야 한다.
@@ -156,6 +155,7 @@ export interface OuterFabricCompositionFillResponse extends FillJudgement {
   styleNo: string;
   applied: boolean;
   updatedBomItemId?: number;
+  updatedBomItemIds?: number[]; // PR-269: 다중 줄 경로(matchMode:'multi')에서 채운 BOM 행 id 들
 }
 
 // PR-235: hasExistingBom=false면 rows는 항상 빈 배열(화면은 비교 없이 바로 저장
@@ -893,11 +893,49 @@ export class MappingCommitService {
             spec: i.spec ?? null,
             consumption: i.consumption == null ? null : Number(i.consumption),
             composition: i.composition ?? null,
+            colorCode: i.colorCode ?? null, // PR-269: 다중 줄 경로의 색상 짝짓기용(1줄 경로는 읽지 않는다)
           }))
         : null;
 
-      const judgement = judgeOuterFabricCompositionFill({ styleNo, registered: !!style, liveRows, incomingRows: payload?.bomItems });
+      // PR-269: 1줄 경로(PR-264/266)를 먼저 그대로 호출하고, 겉감 계열이 여러 줄인 경우에만 색상 짝짓기 경로로 넘어간다.
+      const judgement = judgeOuterFabricCompositionFillWithMulti({ styleNo, registered: !!style, liveRows, incomingRows: payload?.bomItems });
       const responseStyleNo = typeof styleNo === 'string' ? styleNo : '';
+
+      // PR-269: 다중 줄 경로 — 판정은 위에서 잠금 안에서 끝났다. 쓰기는 'fill' 줄의 composition 한 칸뿐이고, 줄마다 판정 때 읽은 값 그대로일 때만
+      // 갱신한다(1줄 경로와 같은 조건부 UPDATE). 한 줄이라도 0행이면 지금까지의 갱신을 모두 롤백한다(부분 적용 금지).
+      if (judgement.matchMode === 'multi') {
+        if (!apply || !judgement.eligible) {
+          if (apply) await queryRunner.rollbackTransaction();
+          return { styleNo: responseStyleNo, applied: false, ...judgement };
+        }
+        const updatedIds: number[] = [];
+        for (const fillRow of (judgement.rows ?? []).filter((r) => r.status === 'fill')) {
+          const live = liveRows?.find((r) => r.bomItemId === fillRow.bomItemId);
+          const update = manager
+            .createQueryBuilder()
+            .update(BomItem)
+            .set({ composition: fillRow.incomingComposition as string })
+            .where('id = :id', { id: fillRow.bomItemId });
+          if (!live || live.composition == null) update.andWhere('composition IS NULL');
+          else update.andWhere('composition = :previous', { previous: live.composition });
+          const result = live ? await update.execute() : { affected: 0 };
+          if (result.affected !== 1) {
+            await queryRunner.rollbackTransaction();
+            return {
+              ...judgement,
+              styleNo: responseStyleNo,
+              applied: false,
+              eligible: false,
+              reason: 'CHANGED_DURING_RUN',
+              message: COMPOSITION_FILL_MESSAGES.CHANGED_DURING_RUN,
+            };
+          }
+          updatedIds.push(fillRow.bomItemId);
+        }
+        await queryRunner.commitTransaction();
+        this.logger.log(`겉감 혼용률 채움(색상별 ${updatedIds.length}줄): BomItem #${updatedIds.join(', #')}`);
+        return { styleNo: responseStyleNo, applied: true, updatedBomItemIds: updatedIds, ...judgement };
+      }
       const target = liveRows?.find((r) => r.bomItemId === judgement.targetBomItemId);
       if (!apply || !judgement.eligible || !target) {
         if (apply) await queryRunner.rollbackTransaction();
