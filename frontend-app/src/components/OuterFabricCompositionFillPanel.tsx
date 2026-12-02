@@ -4,6 +4,15 @@ import { buildSupplementRows, isSelectable, runnableTargets, selectAllEligible, 
 import {
   ABBREVIATION_NOTICE,
   FILL_ABORT_NOTICE,
+  FILL_MULTI_BASIS_LABEL,
+  FILL_MULTI_COLOR_LIST_TITLE,
+  FILL_MULTI_CONFIRM_NOTE,
+  FILL_MULTI_INTRO_NOTE,
+  FILL_MULTI_ROW_HEADERS,
+  FILL_MULTI_ROW_STATUS_LABEL,
+  buildMultiEligibleLabel,
+  describeMultiReason,
+  describePairCheck,
   FILL_BADGE_CLASS,
   FILL_DONE_HINT,
   FILL_FIRST_TIME_HINT,
@@ -28,6 +37,7 @@ import {
   uncheckedNotice,
   type FillAbortReason,
   type FillCheckState,
+  type FillMultiRowView,
   type FillRunResult,
   type FillRunSummary,
 } from '../utils/outerFabricCompositionFill';
@@ -69,9 +79,103 @@ const Value = ({ label, value }: { label: string; value: string }) => (
   </div>
 );
 
+// PR-270: 다중 줄(색상별 여러 줄) 줄별 표 — "엑셀 색상 → 시스템 행 → 채울 값". 값은 받은 문자열 그대로 보여 준다.
+function MultiRowValue({ r }: { r: FillMultiRowView }) {
+  if (r.status === 'fill') {
+    return (
+      <>
+        {r.sourceComposition ? (
+          <>
+            <Value label="엑셀 원문" value={r.sourceComposition} />
+            <Value label="→ 채울 값(풀이)" value={r.incomingComposition ?? ''} />
+          </>
+        ) : (
+          <Value label="채울 값" value={r.incomingComposition ?? ''} />
+        )}
+        {needsAbbreviationNotice(r.incomingComposition) && <div className="text-amber-700">{ABBREVIATION_NOTICE}</div>}
+      </>
+    );
+  }
+  if (r.status === 'ALREADY_FILLED_SAME') return r.existingComposition ? <Value label="저장된 값" value={r.existingComposition} /> : null;
+  if (r.status === 'CONFLICT_DIFFERENT') {
+    return (
+      <>
+        {r.existingComposition && <Value label="기존 값" value={r.existingComposition} />}
+        {r.incomingComposition && <Value label="엑셀 값" value={r.incomingComposition} />}
+      </>
+    );
+  }
+  if (r.status === 'COMPOSITION_UNRECOGNIZED') {
+    return (
+      <>
+        {r.sourceComposition && <Value label="엑셀 원문" value={r.sourceComposition} />}
+        {describeExpansionDetail(r.expansionDetail) && <div className="text-gray-500">사유: {describeExpansionDetail(r.expansionDetail)}</div>}
+      </>
+    );
+  }
+  return null;
+}
+
+function MultiDetail({ row, done }: { row: FillRow; done: boolean }) {
+  const check = row.check as FillCheckState;
+  const multi = check.multi;
+  if (!multi) return null;
+  const rows = multi.rows ?? [];
+  return (
+    <div className="space-y-1" data-testid={`outer-fill-detail-${row.key}`}>
+      {check.status !== 'eligible' && check.reason && <div>{describeMultiReason(check.reason, multi)}</div>}
+      {check.status === 'mismatch' && check.info && describeMismatch(check.info).map((line) => <div key={line}>{line}</div>)}
+      {check.info?.pairChecks && check.info.pairChecks.length > 0 && (
+        <ul className="list-disc pl-4 text-gray-600" data-testid={`outer-fill-pairs-${row.key}`}>
+          {check.info.pairChecks.map((p) => (
+            <li key={p.bomItemId}>BOM 행 #{p.bomItemId} ↔ 엑셀 행 #{p.incomingIndex + 1}: {describePairCheck(p.spec, p.consumption)}</li>
+          ))}
+        </ul>
+      )}
+      {check.info && (check.status === 'mismatch' || check.status === 'eligible') && <div className="text-gray-500">{describeEvidence(check.info)}</div>}
+      {(multi.existingColors || multi.incomingColors) && (
+        <div className="border rounded p-1 bg-white" data-testid={`outer-fill-colors-${row.key}`}>
+          <div className="font-semibold">{FILL_MULTI_COLOR_LIST_TITLE}</div>
+          {multi.existingColors && (
+            <div>시스템 겉감: {multi.existingColors.map((c) => `BOM 행 #${c.bomItemId} ${c.color ?? '(색상 없음)'}`).join(' / ')}</div>
+          )}
+          {multi.incomingColors && (
+            <div>엑셀 겉감: {multi.incomingColors.map((c) => `엑셀 행 #${c.index + 1} ${c.color ?? '(색상 없음)'}`).join(' / ')}</div>
+          )}
+        </div>
+      )}
+      {rows.length > 0 && (
+        <table className="min-w-full border text-xs" data-testid={`outer-fill-multi-table-${row.key}`}>
+          <thead className="bg-gray-100">
+            <tr>{FILL_MULTI_ROW_HEADERS.map((h) => <th key={h} className="border px-1 py-0.5 text-left">{h}</th>)}</tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.bomItemId} className={r.status === 'fill' ? '' : 'text-gray-500 bg-gray-50'} data-testid={`outer-fill-multi-row-${row.key}-${r.bomItemId}`} data-status={r.status}>
+                <td className="border px-1 py-0.5">
+                  <span className="font-mono">{r.incomingColor}</span>
+                  {r.incomingItemName && <div className="text-gray-500">엑셀 행 #{r.incomingIndex + 1}: {r.incomingItemName}</div>}
+                </td>
+                <td className="border px-1 py-0.5">BOM 행 #{r.bomItemId} · 색상 <span className="font-mono">{r.existingColor}</span></td>
+                <td className="border px-1 py-0.5">{FILL_MULTI_BASIS_LABEL[r.matchBasis]}</td>
+                <td className="border px-1 py-0.5">{describePairCheck(r.specCheck, r.consumptionCheck)}</td>
+                <td className="border px-1 py-0.5">
+                  <div className="font-semibold">{r.status === 'fill' && done ? '채움 완료' : FILL_MULTI_ROW_STATUS_LABEL[r.status]}</div>
+                  <MultiRowValue r={r} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
 function CheckDetail({ row, done }: { row: FillRow; done: boolean }) {
   const check = row.check;
   if (!check) return null;
+  if (check.multi) return <MultiDetail row={row} done={done} />;
   if (check.status === 'eligible') {
     const outer = describeIncomingOuterRow(row.style.bomItems, check.outerRowIndex);
     return (
@@ -125,6 +229,7 @@ export function OuterFabricCompositionFillView(p: FillViewProps) {
     <div className="border border-teal-200 rounded p-3 space-y-3 bg-teal-50/40" data-testid="outer-fill">
       <h4 className="font-semibold text-gray-800">{FILL_TITLE}</h4>
       <p className="text-sm text-gray-700" data-testid="outer-fill-intro">{FILL_INTRO_TEXT}</p>
+      <p className="text-sm text-gray-700" data-testid="outer-fill-multi-intro">{FILL_MULTI_INTRO_NOTE}</p>
       <p className="text-xs text-gray-600" data-testid="outer-fill-equivalence">{EQUIVALENCE_NOTE}</p>
       {p.uncheckedCount > 0 && (
         <div className="p-2 bg-amber-50 border border-amber-300 text-amber-800 text-sm rounded" data-testid="outer-fill-unchecked">{uncheckedNotice(p.uncheckedCount)}</div>
@@ -158,12 +263,24 @@ export function OuterFabricCompositionFillView(p: FillViewProps) {
       {p.confirming && !busy && selectedCount > 0 && (
         <div className="border border-amber-300 bg-amber-50 rounded p-3 space-y-2" data-testid="outer-fill-confirm">
           <p className="text-sm">{buildFillConfirmMessage(selectedCount)}</p>
+          {targets.some((r) => r.check?.multi) && <p className="text-sm font-medium" data-testid="outer-fill-multi-confirm-note">{FILL_MULTI_CONFIRM_NOTE}</p>}
           <details className="text-xs text-gray-700">
             <summary className="cursor-pointer">채울 스타일과 값 ({selectedCount})</summary>
             <ul className="list-disc pl-5 mt-1">
               {targets.map((r) => (
                 <li key={r.key}>
-                  <span className="font-mono">{r.styleNo}</span> → <span className="font-mono whitespace-pre-wrap">{r.check?.incomingComposition}</span>
+                  <span className="font-mono">{r.styleNo}</span>
+                  {r.check?.multi ? (
+                    <ul className="list-disc pl-5" data-testid={`outer-fill-confirm-lines-${r.key}`}>
+                      {(r.check.multi.rows ?? []).filter((m) => m.status === 'fill').map((m) => (
+                        <li key={m.bomItemId}>
+                          {m.incomingColor} → BOM 행 #{m.bomItemId}({m.existingColor}) → <span className="font-mono whitespace-pre-wrap">{m.incomingComposition}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <> → <span className="font-mono whitespace-pre-wrap">{r.check?.incomingComposition}</span></>
+                  )}
                   {r.check?.sourceComposition && <span className="text-gray-500"> (엑셀 원문: <span className="font-mono whitespace-pre-wrap">{r.check.sourceComposition}</span>)</span>}
                 </li>
               ))}
@@ -215,7 +332,7 @@ export function OuterFabricCompositionFillView(p: FillViewProps) {
                       {done && (!check || check.status === 'eligible') ? (
                         <span className="text-xs px-2 py-0.5 rounded font-semibold bg-green-600 text-white" data-testid={`outer-fill-badge-${r.key}`}>채움 완료</span>
                       ) : check ? (
-                        <span className={`text-xs px-2 py-0.5 rounded font-semibold ${FILL_BADGE_CLASS[check.status]}`} data-testid={`outer-fill-badge-${r.key}`}>{FILL_STATUS_LABEL[check.status]}</span>
+                        <span className={`text-xs px-2 py-0.5 rounded font-semibold ${FILL_BADGE_CLASS[check.status]}`} data-testid={`outer-fill-badge-${r.key}`}>{check.status === 'eligible' && check.multi?.fillCount ? buildMultiEligibleLabel(check.multi.fillCount) : FILL_STATUS_LABEL[check.status]}</span>
                       ) : (
                         <span className="text-xs text-gray-400">점검 전</span>
                       )}
@@ -350,6 +467,8 @@ export function OuterFabricCompositionFillPanel({ styles, existsMap, existsCheck
           if (next) setChecks((prev) => new Map(prev).set(row.key, { state: next, source: row.style }));
           if (result.kind !== 'notRun') unselect(row.key);
         },
+        undefined,
+        (row) => row.check?.multi?.fillCount, // PR-270: 다중 줄 스타일은 점검 때의 채울 줄 수와 같을 때만 성공으로 센다
       );
       setSummary(summarizeFillRun(outcomes.map((o) => o.result)));
       setAbort(stopped);

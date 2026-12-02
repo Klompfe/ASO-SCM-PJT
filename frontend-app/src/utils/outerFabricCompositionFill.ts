@@ -75,6 +75,11 @@ export const FILL_REASON_TEXT: Record<string, string> = {
   COMPOSITION_UNRECOGNIZED: '엑셀 혼용률을 해석할 수 없어 채우지 않습니다(사전에 없는 약어이거나 합계가 100이 아님). 직접 확인해 주세요.',
   INVALID_INPUT: '입력을 해석할 수 없어 확인이 필요합니다.',
   CHANGED_DURING_RUN: '실행 중 값이 바뀌어 채우지 않았습니다. 다시 점검하세요.',
+  // PR-270: 다중 줄 사유(줄 수가 필요한 OUTER_ROW_COUNT_MISMATCH 는 describeMultiReason 이 숫자를 넣어 보여 준다).
+  OUTER_ROWS_TOO_MANY: '겉감이 8줄을 넘어 채울 수 없습니다.',
+  OUTER_ROW_COUNT_MISMATCH: '시스템 겉감과 엑셀 겉감의 줄 수가 달라 채울 수 없습니다.',
+  OUTER_COLOR_NO_MATCH: '색상으로 줄을 짝지을 수 없습니다. 직접 입력해 주세요.',
+  OUTER_COLOR_AMBIGUOUS: '같은 색상이 겹치거나 짝이 여러 가지로 나와 채울 수 없습니다. 직접 입력해 주세요.',
   DUPLICATE: '같은 스타일 번호가 업로드 목록에 둘 이상이라 어느 시트가 맞는지 판단할 수 없습니다 — 한 시트만 남기고 다시 점검하세요.',
   CALL_FAILED: '점검 호출에 실패했거나 시간이 초과되었습니다 — 다시 점검하세요.',
   BAD_RESPONSE: '서버 응답을 해석할 수 없어 채울 수 있음으로 보지 않습니다 — 다시 점검하세요.',
@@ -82,13 +87,55 @@ export const FILL_REASON_TEXT: Record<string, string> = {
   RUN_FAILED: '실행에 실패해 결과를 확인할 수 없습니다 — 다시 점검하세요.',
 };
 
+// PR-270: 색상별 여러 줄(다중 줄 경로, 서버 PR-269)에서만 오는 사유·줄 상태. 위 12종과 별도 목록이다(서버도 별도 타입
+// OuterFabricMultiFillReason 으로 둔다 — 계약 테스트가 서버 파일과 대조한다). 구버전 응답에는 나오지 않는다.
+export const FILL_MULTI_REASONS = ['OUTER_ROWS_TOO_MANY', 'OUTER_ROW_COUNT_MISMATCH', 'OUTER_COLOR_NO_MATCH', 'OUTER_COLOR_AMBIGUOUS'] as const;
+export type FillMultiReason = (typeof FILL_MULTI_REASONS)[number];
+export const FILL_MULTI_ROW_STATUSES = ['fill', 'NO_INCOMING_COMPOSITION', 'COMPOSITION_UNRECOGNIZED', 'ALREADY_FILLED_SAME', 'CONFLICT_DIFFERENT'] as const;
+export type FillMultiRowStatus = (typeof FILL_MULTI_ROW_STATUSES)[number];
+export const FILL_MULTI_MAX_ROWS = 8;
+
 export type FillValueCheck = 'match' | 'mismatch' | 'notCompared';
+
+export interface FillPairCheckView {
+  bomItemId: number;
+  incomingIndex: number;
+  spec: FillValueCheck;
+  consumption: FillValueCheck;
+}
 
 export interface FillInfoView {
   outerSpec: FillValueCheck;
   outerConsumption: FillValueCheck;
   comparableOtherRows: number;
   matchedOtherRows: number;
+  pairChecks?: FillPairCheckView[]; // PR-270: 다중 줄 응답의 짝별 규격·요척 비교
+}
+
+// PR-270: 다중 줄 응답의 줄별 결과(화면용). 값은 서버가 준 문자열 그대로이고, 엑셀 원문은 보낸 값과 대조해 확인한 것만 담는다.
+export interface FillMultiRowView {
+  bomItemId: number;
+  incomingIndex: number;
+  incomingItemName?: string; // 보낸 엑셀 행의 자재명(표시용)
+  existingColor: string;
+  incomingColor: string;
+  matchBasis: 'exact' | 'abbr';
+  status: FillMultiRowStatus;
+  specCheck: FillValueCheck;
+  consumptionCheck: FillValueCheck;
+  existingComposition?: string;
+  incomingComposition?: string; // fill: 채울 값(풀이 또는 원문) / 기존 값이 있는 줄: 비교용 엑셀 값
+  sourceComposition?: string; // 엑셀 원문(풀었거나 해석 불가·비교용일 때)
+  expansionDetail?: string;
+}
+
+export interface FillMultiView {
+  existingCount: number;
+  incomingCount: number;
+  fillCount?: number;
+  rows?: FillMultiRowView[];
+  existingColors?: { bomItemId: number; color: string | null }[];
+  incomingColors?: { index: number; color: string | null }[];
 }
 
 export interface FillCheckState {
@@ -102,9 +149,10 @@ export interface FillCheckState {
   outerRowIndex?: number; // 업로드 행 목록에서 엑셀 겉감 행의 인덱스
   targetBomItemId?: number; // 채울 대상 기존 BOM 행 번호
   info?: FillInfoView;
+  multi?: FillMultiView; // PR-270: 다중 줄 응답일 때만(이때 incomingComposition·outerRowIndex·targetBomItemId 는 없다)
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isObject =(v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isKnownReason = (v: unknown): v is FillReason => typeof v === 'string' && (FILL_KNOWN_REASONS as readonly string[]).includes(v);
 const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v : undefined);
 const isIndex = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0;
@@ -115,7 +163,17 @@ function parseInfo(v: unknown): FillInfoView | undefined {
   if (!isObject(v)) return undefined;
   const { outerSpec, outerConsumption, comparableOtherRows, matchedOtherRows } = v;
   if (!isValueCheck(outerSpec) || !isValueCheck(outerConsumption) || !isIndex(comparableOtherRows) || !isIndex(matchedOtherRows)) return undefined;
-  return { outerSpec, outerConsumption, comparableOtherRows, matchedOtherRows };
+  const out: FillInfoView = { outerSpec, outerConsumption, comparableOtherRows, matchedOtherRows };
+  // PR-270: 짝별 비교(다중 줄 응답). 형식이 이상하면 표시만 생략한다(판정에는 쓰지 않는다).
+  if (Array.isArray(v.pairChecks)) {
+    const pairs: FillPairCheckView[] = [];
+    for (const p of v.pairChecks) {
+      if (!isObject(p) || !isId(p.bomItemId) || !isIndex(p.incomingIndex) || !isValueCheck(p.spec) || !isValueCheck(p.consumption)) return out;
+      pairs.push({ bomItemId: p.bomItemId, incomingIndex: p.incomingIndex, spec: p.spec, consumption: p.consumption });
+    }
+    out.pairChecks = pairs;
+  }
+  return out;
 }
 
 // 업로드한 행(점검 요청에 실은 것). 혼용률 대조에만 쓴다.
@@ -146,6 +204,114 @@ function verifyFillValue(res: Record<string, unknown>, sent: string | undefined,
   return null;
 }
 
+// ── PR-270: 다중 줄(색상별 여러 줄) 응답 해석 ────────────────────────────────
+// matchMode==='multi' 일 때만 쓴다. 선택 가능(eligible)이 되려면 줄별 결과가 전부 올바른 형태이고 줄 수가 서버 요약과 맞아야 하며,
+// 하나라도 이상하면 "확인 필요"(선택 불가)다. 최상위에 단일 대상 필드(targetBomItemId·outerRowIndex·incomingComposition)가 있으면 모순이다.
+const isFillMultiReason = (v: unknown): v is FillMultiReason => typeof v === 'string' && (FILL_MULTI_REASONS as readonly string[]).includes(v);
+const isFillMultiRowStatus = (v: unknown): v is FillMultiRowStatus => typeof v === 'string' && (FILL_MULTI_ROW_STATUSES as readonly string[]).includes(v);
+const isCount = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0;
+
+function parseMultiSummary(v: unknown): FillMultiView | null {
+  if (!isObject(v) || !isCount(v.existingCount) || !isCount(v.incomingCount)) return null;
+  if (v.fillCount !== undefined && !isCount(v.fillCount)) return null;
+  const out: FillMultiView = { existingCount: v.existingCount, incomingCount: v.incomingCount, ...(v.fillCount !== undefined ? { fillCount: v.fillCount as number } : {}) };
+  // 색상 목록은 원인 표시용이다 — 형식이 이상하면 생략한다.
+  const colorOf = (c: unknown): string | null | undefined => (c === null ? null : typeof c === 'string' ? c : undefined);
+  if (Array.isArray(v.existingColors)) {
+    const list = v.existingColors.map((e) => (isObject(e) && isId(e.bomItemId) && colorOf(e.color) !== undefined ? { bomItemId: e.bomItemId, color: colorOf(e.color) as string | null } : null));
+    if (list.every((e) => e !== null)) out.existingColors = list as { bomItemId: number; color: string | null }[];
+  }
+  if (Array.isArray(v.incomingColors)) {
+    const list = v.incomingColors.map((e) => (isObject(e) && isIndex(e.index) && colorOf(e.color) !== undefined ? { index: e.index, color: colorOf(e.color) as string | null } : null));
+    if (list.every((e) => e !== null)) out.incomingColors = list as { index: number; color: string | null }[];
+  }
+  return out;
+}
+
+function parseMultiRows(raw: unknown, multi: FillMultiView, request: FillRequestStyle): FillMultiRowView[] | null {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > FILL_MULTI_MAX_ROWS) return null;
+  if (raw.length !== multi.existingCount || raw.length !== multi.incomingCount) return null;
+  const ids = new Set<number>();
+  const indexes = new Set<number>();
+  const out: FillMultiRowView[] = [];
+  for (const r of raw) {
+    if (!isObject(r) || !isId(r.bomItemId) || !isIndex(r.incomingIndex) || !isFillMultiRowStatus(r.status)) return null;
+    if (ids.has(r.bomItemId) || indexes.has(r.incomingIndex)) return null;
+    ids.add(r.bomItemId);
+    indexes.add(r.incomingIndex);
+    const sentRow = request.bomItems?.[r.incomingIndex];
+    if (!sentRow) return null; // 보내지 않은 행을 가리킨다
+    const existingColor = text(r.existingColor);
+    const incomingColor = text(r.incomingColor);
+    if (!existingColor || !incomingColor) return null;
+    if (r.matchBasis !== 'exact' && r.matchBasis !== 'abbr') return null;
+    if (!isValueCheck(r.specCheck) || !isValueCheck(r.consumptionCheck)) return null;
+    const sent = sentComposition(request, r.incomingIndex);
+    const itemName = (sentRow as { itemName?: unknown }).itemName;
+    const view: FillMultiRowView = {
+      bomItemId: r.bomItemId, incomingIndex: r.incomingIndex, existingColor, incomingColor, matchBasis: r.matchBasis, status: r.status,
+      specCheck: r.specCheck, consumptionCheck: r.consumptionCheck,
+      ...(typeof itemName === 'string' && itemName.trim() !== '' ? { incomingItemName: itemName.replace(/\s+/g, ' ').trim() } : {}),
+    };
+    if (r.status === 'fill') {
+      const incoming = text(r.incomingComposition);
+      if (!incoming) return null;
+      const verified = verifyFillValue(r, sent, incoming); // 채울 값이 보낸 엑셀 줄의 값에서 나온 것인지(PR-266 과 같은 검사)
+      if (!verified) return null;
+      view.incomingComposition = incoming;
+      if (verified.source) view.sourceComposition = verified.source;
+    } else if (r.status === 'ALREADY_FILLED_SAME' || r.status === 'CONFLICT_DIFFERENT') {
+      const existing = text(r.existingComposition);
+      const incoming = text(r.incomingComposition);
+      if (!existing || !incoming || sent == null || r.sourceComposition !== sent) return null;
+      view.existingComposition = existing;
+      view.incomingComposition = incoming;
+      view.sourceComposition = sent;
+    } else if (r.status === 'COMPOSITION_UNRECOGNIZED') {
+      if (sent == null || r.sourceComposition !== sent || sent === '') return null;
+      view.sourceComposition = sent;
+      if (text(r.expansionDetail)) view.expansionDetail = r.expansionDetail as string;
+    }
+    out.push(view);
+  }
+  return out;
+}
+
+const MULTI_ROW_STATUS_TO_REASON: Record<Exclude<FillMultiRowStatus, 'fill'>, FillReason> = {
+  NO_INCOMING_COMPOSITION: 'NO_INCOMING_COMPOSITION',
+  COMPOSITION_UNRECOGNIZED: 'COMPOSITION_UNRECOGNIZED',
+  ALREADY_FILLED_SAME: 'ALREADY_FILLED_SAME',
+  CONFLICT_DIFFERENT: 'CONFLICT_DIFFERENT',
+};
+
+function interpretMultiCheck(res: Record<string, unknown>, request: FillRequestStyle, message: string | undefined, info: FillInfoView | undefined): FillCheckState {
+  const multi = parseMultiSummary(res.multi);
+  if (!multi) return bad(message);
+  const { reason } = res;
+
+  if (res.eligible === true) {
+    if (reason !== undefined || !info) return bad(message);
+    if (res.targetBomItemId !== undefined || res.outerRowIndex !== undefined || res.incomingComposition !== undefined) return bad(message);
+    const rows = parseMultiRows(res.rows, multi, request);
+    if (!rows) return bad(message);
+    const fillCount = rows.filter((r) => r.status === 'fill').length;
+    if (fillCount < 1 || (multi.fillCount !== undefined && multi.fillCount !== fillCount)) return bad(message);
+    return { status: 'eligible', message, info, multi: { ...multi, fillCount, rows } };
+  }
+
+  if (isFillMultiReason(reason)) {
+    return { status: 'notPossible', reason, message, ...(info ? { info } : {}), multi };
+  }
+  if (reason === 'FILE_MISMATCH') return info ? { status: 'mismatch', reason, message, info, multi } : bad(message);
+  if (reason === 'CONFLICT_DIFFERENT' || reason === 'ALREADY_FILLED_SAME' || reason === 'NO_INCOMING_COMPOSITION' || reason === 'COMPOSITION_UNRECOGNIZED') {
+    const rows = parseMultiRows(res.rows, multi, request);
+    if (!rows || rows.some((r) => r.status === 'fill')) return bad(message);
+    if (!rows.some((r) => r.status !== 'fill' && MULTI_ROW_STATUS_TO_REASON[r.status] === reason)) return bad(message);
+    return { status: FILL_REASON_TO_STATUS[reason], reason, message, ...(info ? { info } : {}), multi: { ...multi, rows } };
+  }
+  return bad(message);
+}
+
 // 사전 점검(check) 응답 → 화면 상태. 응답은 axios 인터셉터가 이미 { data } 를 벗긴 본문이다(여기서 다시 벗기지 않는다).
 // 상태를 화면에 보여 주는 데 필요한 값이 하나라도 없거나 이상하면 "확인 필요".
 export function interpretFillCheckResponse(res: unknown, request: FillRequestStyle): FillCheckState {
@@ -155,6 +321,7 @@ export function interpretFillCheckResponse(res: unknown, request: FillRequestSty
   if (res.styleNo !== request.styleNo) return bad(message);
   if (typeof eligible !== 'boolean' || applied !== false) return bad(message); // 읽기 전용 점검이 applied:true 라고 답하면 모순
   const info = parseInfo(res.info);
+  if (res.matchMode === 'multi') return interpretMultiCheck(res, request, message, info); // PR-270: 그 밖(matchMode 없음·'single')은 아래 기존 해석 그대로
 
   if (eligible) {
     const incomingComposition = text(res.incomingComposition);
@@ -235,14 +402,31 @@ export interface FillRunResult {
   at?: string;
   // 서버가 거부하면서 알려 준 새 상태(행에 반영한다).
   state?: FillCheckState;
+  multi?: boolean; // PR-270: 다중 줄 응답에 대한 거부(전체 취소 안내에 쓴다)
+  lines?: number; // PR-270: 다중 줄 성공 때 서버가 채웠다고 알린 줄 수(점검 때의 fillCount 와 같을 때만 성공으로 센다)
 }
 
 // 실행 응답 → 결과. **applied:true 이고 eligible:true 인 응답만 성공**(filled)이다.
-export function interpretFillRunResponse(res: unknown): FillRunResult {
+// PR-270: expectedFillCount 는 다중 줄 점검에서 받은 채울 줄 수다. 다중 줄 성공은 updatedBomItemIds 가 그 수와 같은 길이의 배열일 때만 성공이고,
+// 점검과 실행의 경로(다중/단일)가 다르거나 줄 수가 다르면 성공으로 세지 않는다(이미 일부가 쓰였을 수 있으니 다시 점검하게 한다).
+export function interpretFillRunResponse(res: unknown, expectedFillCount?: number): FillRunResult {
   if (!isObject(res)) return { kind: 'failed', reason: 'BAD_RESPONSE' };
   const { eligible, applied, reason } = res;
   const message = text(res.message);
-  if (applied === true && eligible === true) return { kind: 'filled', message };
+  if (applied === true && eligible === true) {
+    const multiResponse = res.matchMode === 'multi';
+    if (!multiResponse && expectedFillCount === undefined) return { kind: 'filled', message };
+    const ids = res.updatedBomItemIds;
+    const valid = multiResponse && expectedFillCount !== undefined && Array.isArray(ids) && ids.length === expectedFillCount && ids.every(isId) && new Set(ids).size === ids.length;
+    return valid ? { kind: 'filled', message, lines: expectedFillCount } : { kind: 'failed', reason: 'LINES_MISMATCH', message };
+  }
+  if (applied === false && eligible === false && isFillMultiReason(reason) && res.matchMode === 'multi') {
+    // 실행 시점에 다시 판정했더니 짝을 못 짓는 등 다중 줄 사유로 거부됨(쓰지 않음).
+    const state: FillCheckState = { status: 'notPossible', reason, message };
+    const multi = parseMultiSummary(res.multi);
+    if (multi) state.multi = multi;
+    return { kind: 'rejected', reason, message, state };
+  }
   if (applied !== false || eligible !== false || !isKnownReason(reason) || reason === 'INVALID_INPUT') {
     return { kind: 'failed', reason: reason === 'INVALID_INPUT' ? reason : 'BAD_RESPONSE', message };
   }
@@ -257,7 +441,7 @@ export function interpretFillRunResponse(res: unknown): FillRunResult {
   if (status === 'unrecognized' && text(res.expansionDetail)) state.expansionDetail = res.expansionDetail as string;
   const info = parseInfo(res.info);
   if (info) state.info = info;
-  return { kind: 'rejected', reason, message, state };
+  return { kind: 'rejected', reason, message, state, ...(res.matchMode === 'multi' ? { multi: true } : {}) };
 }
 
 // 호출 예외 → 결과. 401 은 로그인 만료(즉시 중단), 그 밖의 분류는 겉감 보충과 같은 함수(5xx / 시간 초과 / 네트워크 / 4xx).
@@ -290,6 +474,7 @@ export async function runFillQueue<R>(
   runOne: (row: R) => Promise<unknown>,
   onProgress?: (done: number, total: number, outcome: FillQueueOutcome<R>) => void,
   now: () => Date = () => new Date(),
+  expectedFillCount?: (row: R) => number | undefined, // PR-270: 다중 줄 스타일의 점검 때 채울 줄 수(없으면 단일 줄 판정)
 ): Promise<{ outcomes: FillQueueOutcome<R>[]; abort: FillAbortReason | null }> {
   const outcomes: FillQueueOutcome<R>[] = [];
   let consecutive = 0;
@@ -300,7 +485,7 @@ export async function runFillQueue<R>(
       result = { kind: 'notRun', reason: abort === 'authExpired' ? 'AUTH_EXPIRED' : 'SERVER_ERRORS' };
     } else {
       try {
-        result = interpretFillRunResponse(await runOne(row));
+        result = interpretFillRunResponse(await runOne(row), expectedFillCount?.(row));
       } catch (error) {
         result = interpretFillRunError(error, now);
       }
@@ -343,14 +528,15 @@ export const formatFillSummary = (totalFilled: number, s: FillRunSummary): strin
 
 export function describeFillRun(r: FillRunResult): string {
   switch (r.kind) {
-    case 'filled': return '혼용률 채움';
+    case 'filled': return r.lines ? `성공(${r.lines}줄 채움)` : '혼용률 채움';
     case 'rejected': return r.reason === 'CHANGED_DURING_RUN'
-      ? FILL_REASON_TEXT.CHANGED_DURING_RUN
+      ? (r.multi ? FILL_MULTI_CHANGED_TEXT : FILL_REASON_TEXT.CHANGED_DURING_RUN)
       : `서버가 채우지 않았습니다 — ${(r.reason && FILL_REASON_TEXT[r.reason]) || r.message || '다른 파일로 보입니다.'}`;
     case 'serverError': return `서버 오류 — 관리자에게 알려 주세요(${r.reason ?? ''} · ${r.at ?? ''})`;
     case 'authExpired': return '로그인이 만료되어 실패했습니다 — 다시 로그인한 뒤 점검하세요.';
     case 'notRun': return r.reason === 'AUTH_EXPIRED' ? '로그인이 만료되어 실행하지 않았습니다.' : '서버 오류가 연속으로 발생해 실행하지 않았습니다.';
     default: {
+      if (r.reason === 'LINES_MISMATCH') return FILL_LINES_MISMATCH_TEXT;
       const why = r.reason === 'TIMEOUT' ? '시간이 초과되었습니다' : r.reason === 'NETWORK' ? '서버에 연결하지 못했습니다' : r.reason === 'BAD_RESPONSE' ? '서버 응답을 해석할 수 없습니다' : r.reason === 'INVALID_INPUT' ? '입력을 해석할 수 없습니다' : (r.reason ?? '알 수 없는 오류');
       return `실패 — ${why}${r.at ? ` (${r.at})` : ''}`;
     }
@@ -406,9 +592,34 @@ export const EQUIVALENCE_NOTE = '표기 형식(%·쉼표 등)이 달라도 소�
 export const ABBREVIATION_NOTICE = '약어 표기로 보입니다. 수입서류에 쓸 표기를 확인해 주세요';
 export const needsAbbreviationNotice = (value: string | undefined): boolean => looksLikeAbbreviatedComposition(value);
 
+// ── PR-270: 다중 줄(색상별 여러 줄) 표시 문구 ──────────────────────────────────
+export const FILL_MULTI_ROW_STATUS_LABEL: Record<FillMultiRowStatus, string> = {
+  fill: '채움',
+  ALREADY_FILLED_SAME: '이미 같은 값(그대로 둠)',
+  CONFLICT_DIFFERENT: '다른 값 있음(기존 값 유지)',
+  NO_INCOMING_COMPOSITION: '엑셀에 혼용률 없음(건너뜀)',
+  COMPOSITION_UNRECOGNIZED: '약어 해석 불가(건너뜀)',
+};
+export const FILL_MULTI_BASIS_LABEL: Record<'exact' | 'abbr', string> = { exact: '색상 일치', abbr: '약자 일치' };
+export const buildMultiEligibleLabel = (fillCount: number): string => `채울 수 있음(줄별 ${fillCount}줄)`;
+export const describeMultiReason = (reason: string, multi?: FillMultiView): string => {
+  if (reason === 'OUTER_ROW_COUNT_MISMATCH' && multi) return `시스템 겉감 ${multi.existingCount}줄, 엑셀 겉감 ${multi.incomingCount}줄로 줄 수가 달라 채울 수 없습니다`;
+  return FILL_REASON_TEXT[reason] ?? '';
+};
+export const FILL_MULTI_COLOR_LIST_TITLE = '색상 목록(짝이 안 되는 원인 확인용)';
+export const FILL_MULTI_ROW_HEADERS = ['엑셀 색상', '시스템 행', '짝 근거', '규격·요척', '채울 값 · 결과'] as const;
+export const FILL_MULTI_CONFIRM_NOTE =
+  '색상별 겉감 줄은 위 표의 짝대로 줄마다 혼용률 칸만 채웁니다. 이미 값이 있는 줄·엑셀에 혼용률이 없는 줄은 바뀌지 않습니다. 한 줄이라도 실행 중 값이 바뀌면 그 스타일은 전부 취소됩니다. 처음에는 1개 스타일만 선택해 결과를 확인하세요.';
+export const FILL_MULTI_CHANGED_TEXT = '실행 중 값이 바뀌어 채우지 않았습니다(전체 취소됨). 다시 점검하세요.';
+export const FILL_LINES_MISMATCH_TEXT = '확인 필요 — 서버가 쓴 줄 수가 예상과 다릅니다. 이미 일부 또는 전체가 채워졌을 수 있으니 다시 점검하세요.';
+export const FILL_MULTI_INTRO_NOTE =
+  '겉감이 색상별로 여러 줄이면(8줄까지) 엑셀의 색상과 시스템의 색상으로 줄을 짝지어, 줄마다 비어 있는 혼용률 칸만 채웁니다. 짝이 하나로 정해지지 않으면 채우지 않습니다.';
+const PAIR_WORD: Record<FillValueCheck, string> = { match: '일치', mismatch: '다름', notCompared: '비교 안 함' };
+export const describePairCheck = (spec: FillValueCheck, consumption: FillValueCheck): string => `규격 ${PAIR_WORD[spec]} · 요척 ${PAIR_WORD[consumption]}`;
+
 export const FILL_TITLE = '겉감 혼용률 일괄 채우기';
 export const FILL_INTRO_TEXT =
-  '엑셀 파일의 겉감 혼용률을, 이미 등록된 스타일의 겉감 행(혼용률이 비어 있는 경우)에만 채웁니다. 이미 값이 있거나 겉감 행이 2줄 이상인 스타일, 다른 파일로 보이는 스타일은 채우지 않습니다. 스타일 정보·자재명·수량·단가 등은 바뀌지 않습니다.';
+  '엑셀 파일의 겉감 혼용률을, 이미 등록된 스타일의 겉감 행(혼용률이 비어 있는 경우)에만 채웁니다. 이미 값이 있는 칸과 다른 파일로 보이는 스타일은 채우지 않습니다(겉감이 색상별 여러 줄인 스타일은 아래 안내를 보세요). 스타일 정보·자재명·수량·단가 등은 바뀌지 않습니다.';
 export const FILL_FIRST_TIME_HINT = '처음에는 1개 스타일만 선택해 결과를 확인한 뒤 나머지를 진행하세요.';
 export const buildFillConfirmMessage = (count: number): string =>
   `선택한 ${count}개 스타일의 겉감 행 혼용률 칸만 채웁니다. 이미 값이 있는 칸, 자재명, 수량, 단가 등 다른 정보는 바뀌지 않습니다. 처음에는 1개 스타일만 선택해 결과를 확인하세요.`;
