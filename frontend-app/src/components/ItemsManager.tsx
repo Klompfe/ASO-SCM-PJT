@@ -14,6 +14,7 @@ import { StyleReviewList } from './StyleReviewList';
 import { OuterFabricSupplementPanel } from './OuterFabricSupplementPanel';
 import { OuterFabricCompositionFillPanel } from './OuterFabricCompositionFillPanel';
 import { getErrorMessage } from '../utils/errorMessage';
+import { bomRowDeleteConfirmMessage } from '../utils/bomRowDeleteConfirm';
 import { getMaterialCategories, type MaterialCategory } from '../api/materialCategories.service';
 import { getMaterialPackagingUnitRules, type MaterialPackagingUnitRule } from '../api/materialPackagingUnitRules.service';
 import { activeCategories } from '../utils/materialCategories';
@@ -780,10 +781,7 @@ export const ItemsManager: React.FC<ItemsManagerProps> = ({ onOrderItem, onBulkO
   // PR-197: 저장된 BOM 행 삭제 — 이 스타일 BOM에서만 빠진다(자재 마스터/발주는 그대로).
   // 사람이 버튼을 눌러야만 동작(자동 정리 없음).
   const handleDeleteBomItem = async (row: BomItemRow) => {
-    const ok = window.confirm(
-      `"${row.material?.name ?? ''}" 행을 이 스타일 자재명세에서 삭제합니다.\n` +
-      '이 스타일 BOM에서만 빠집니다. 자재 마스터와 기존 발주는 그대로입니다.\n계속하시겠습니까?',
-    );
+    const ok = window.confirm(bomRowDeleteConfirmMessage(row.material?.name ?? ''));
     if (!ok) return;
     setDeletingBomItemId(row.id);
     try {

@@ -309,16 +309,15 @@ describe('BomsService.updateItem/deleteItem/swapMaterial (PR-197)', () => {
   });
 
   describe('deleteItem', () => {
-    it('정상 삭제되고, Item(자재 마스터)은 건드리지 않으며, 같은 스타일 연결 발주(취소 제외) 건수를 함께 돌려준다', async () => {
+    it('같은 스타일 연결 발주(취소 제외)가 있으면 400 으로 거부하고 삭제하지 않는다(PR-272)', async () => {
       (bomItemRepository.findOne as jest.Mock).mockResolvedValue({
         id: 10, material: { id: 1 }, bom: { style: { styleNo: 'ST-1' } },
       } as any);
       (purchaseOrderRepository.count as jest.Mock).mockResolvedValue(2);
 
-      const result = await service.deleteItem(10);
+      await expect(service.deleteItem(10)).rejects.toThrow(BadRequestException);
 
-      expect(result).toEqual({ deletedId: 10, linkedPurchaseOrderCount: 2 });
-      expect(bomItemRepository.delete).toHaveBeenCalledWith(10);
+      expect(bomItemRepository.delete).not.toHaveBeenCalled();
       expect(itemRepository.findOne).not.toHaveBeenCalled(); // Item(자재 마스터)은 건드리지 않는다
     });
 

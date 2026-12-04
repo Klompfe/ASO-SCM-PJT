@@ -10,6 +10,7 @@ import { BomItem } from '../../boms/entities/bom-item.entity';
 import { ImportFile, ImportStatus } from '../../imports/entities/import-file.entity';
 import { Item, ItemType } from '../../items/entities/item.entity';
 import { PurchaseOrder, PurchaseOrderStatus } from '../../purchase-orders/entities/purchase-order.entity';
+import { linkedPurchaseOrderWhere } from '../../purchase-orders/utils/linked-purchase-order.util';
 import { CommitMappingDto, CommitBomItemDto } from '../dto/commit-mapping.dto';
 import { BomDiffRequestDto } from '../dto/bom-diff.dto';
 import { BomReconcileRequestDto } from '../dto/bom-reconcile.dto';
@@ -442,7 +443,7 @@ export class MappingCommitService {
         const materialId = target.material?.id;
         const linkedCount = materialId
           ? await queryRunner.manager.count(PurchaseOrder, {
-              where: { styleNo, itemId: materialId, status: Not(PurchaseOrderStatus.CANCELLED) },
+              where: linkedPurchaseOrderWhere(styleNo, materialId),
             })
           : 0;
         if (linkedCount > 0) {
@@ -553,7 +554,7 @@ export class MappingCommitService {
     const receivedCounts = new Map<number, number>();
     if (materialIds.length > 0) {
       const pos = await this.dataSource.manager.find(PurchaseOrder, {
-        where: { styleNo, itemId: In(materialIds), status: Not(PurchaseOrderStatus.CANCELLED) },
+        where: linkedPurchaseOrderWhere(styleNo, In(materialIds)),
       });
       for (const po of pos) {
         linkedCounts.set(po.itemId, (linkedCounts.get(po.itemId) ?? 0) + 1);

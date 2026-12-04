@@ -8,6 +8,7 @@ import { SwapBomItemMaterialDto } from './dto/swap-bom-item-material.dto';
 import { RenameBomItemMaterialDto } from './dto/rename-bom-item-material.dto';
 import { Item, ItemType } from '../items/entities/item.entity';
 import { PurchaseOrder, PurchaseOrderStatus } from '../purchase-orders/entities/purchase-order.entity';
+import { linkedPurchaseOrderWhere } from '../purchase-orders/utils/linked-purchase-order.util';
 import { LABEL_SET } from './label-set.constants';
 import { areBomContentsIdentical, normalizeMaterialName, pickActiveBom } from './utils/active-bom.util';
 import { normalizeForFuzzyMatch } from './utils/bom-name-normalize.util';
@@ -188,9 +189,9 @@ export class BomsService {
   }
 
   // PR-197: 저장된 BOM 행 삭제 — 이 스타일 BOM에서만 빠진다. 자재 마스터(Item)와
-  // 기존 발주(PurchaseOrder)는 절대 건드리지 않는다(재고·입고 로직 변경 없음). 같은
-  // 자재로 이 스타일에 연결된 취소 아닌 발주가 있으면 삭제를 막지 않되 건수를 함께
-  // 돌려줘 화면이 확인창에서 사람에게 알리게 한다.
+  // 기존 발주(PurchaseOrder)는 절대 건드리지 않는다(재고·입고 로직 변경 없음).
+  // PR-272: 같은 자재로 이 스타일에 연결된 취소 아닌 발주가 있으면(PR-235 판정) 쓰기 전에
+  // 거부한다. 성공 응답의 linkedPurchaseOrderCount 는 형태 유지용이라 항상 0 이다.
   async deleteItem(id: number): Promise<{ deletedId: number; linkedPurchaseOrderCount: number }> {
     const bomItem = await this.bomItemRepository.findOne({
       where: { id },
@@ -205,12 +206,17 @@ export class BomsService {
     let linkedPurchaseOrderCount = 0;
     if (styleNo && materialId) {
       linkedPurchaseOrderCount = await this.purchaseOrderRepository.count({
-        where: { styleNo, itemId: materialId, status: Not(PurchaseOrderStatus.CANCELLED) },
+        where: linkedPurchaseOrderWhere(styleNo, materialId),
       });
+    }
+    if (linkedPurchaseOrderCount > 0) {
+      throw new BadRequestException(
+        `발주·입고·선적이 연결된 행은 삭제할 수 없습니다 — 이 스타일에 이 자재의 발주(취소 제외) ${linkedPurchaseOrderCount}건이 있습니다.`,
+      );
     }
 
     await this.bomItemRepository.delete(id);
-    this.logger.log(`BomItem #${id} 삭제됨(자재 마스터/발주는 유지) — 연결된 발주(취소 제외) ${linkedPurchaseOrderCount}건`);
+    this.logger.log(`BomItem #${id} 삭제됨(자재 마스터는 유지)`);
     return { deletedId: id, linkedPurchaseOrderCount };
   }
 
@@ -218,8 +224,10 @@ export class BomsService {
   // 용도). 없는 자재는 새로 만들지 않고 400 — 새 자재는 기존 자재 등록 화면에서만
   // 만든다. 스타일 연결 발주(PurchaseOrder.itemId)는 바꾸지 않는다(이 BOM 행과
   // 발주는 서로 다른 레코드 — 발주를 다른 자재로 옮기는 기능이 아니다).
+  // PR-272: 지금 자재로 이 스타일에 연결된 발주가 있으면(PR-235 판정) 쓰기 전에 거부한다 —
+  // 교체하면 발주가 가리키는 자재의 BOM 행이 없어질 수 있다.
   async swapMaterial(id: number, dto: SwapBomItemMaterialDto): Promise<BomItem> {
-    const bomItem = await this.bomItemRepository.findOne({ where: { id }, relations: ['material'] });
+    const bomItem = await this.bomItemRepository.findOne({ where: { id }, relations: ['material', 'bom', 'bom.style'] });
     if (!bomItem) {
       throw new NotFoundException(`ID가 ${id}인 자재명세 항목을 찾을 수 없습니다.`);
     }
@@ -237,6 +245,17 @@ export class BomsService {
     }
 
     const beforeMaterialId = bomItem.material?.id ?? null;
+    const styleNo = bomItem.bom?.style?.styleNo;
+    if (styleNo && beforeMaterialId != null) {
+      const linkedCount = await this.purchaseOrderRepository.count({
+        where: linkedPurchaseOrderWhere(styleNo, beforeMaterialId),
+      });
+      if (linkedCount > 0) {
+        throw new BadRequestException(
+          `발주·입고·선적이 연결된 행은 자재를 교체할 수 없습니다 — 이 스타일에 이 자재의 발주(취소 제외) ${linkedCount}건이 있습니다.`,
+        );
+      }
+    }
     bomItem.material = newMaterial;
     // PR-231: 수동 지정 값은 "이 자재(행)"에 대한 사람의 판단이라, 자재 자체가 바뀌면
     // 더 이상 유효하지 않다 — 이어지지 않는 것(초기화)이 기본(사용자 확정 요구사항).

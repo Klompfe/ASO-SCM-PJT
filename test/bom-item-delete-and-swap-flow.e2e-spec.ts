@@ -65,9 +65,13 @@ describe('BOM 행 삭제·자재 교체·요척 수정 (PR-197)', () => {
       await post('/purchase-orders').send({ supplierId, itemId: materialItemId, quantity: 10, unitPrice: 1, styleNo }).expect(201);
     });
 
-    it('삭제하면 그 행만 없어지고(Item 마스터는 그대로), 연결된 발주(취소 제외) 건수를 함께 돌려준다', async () => {
+    it('발주를 취소한 뒤 삭제하면 그 행만 없어진다(Item 마스터·취소 발주는 그대로) — 연결 중에는 400(PR-272)', async () => {
+      await del(`/boms/items/${bomItemId}`).expect(400);
+      const poId = (await get('/purchase-orders').query({ styleNo }).expect(200)).body.data[0].id;
+      await patch(`/purchase-orders/${poId}/status`).send({ status: 'CANCELLED' }).expect(200);
+
       const res = await del(`/boms/items/${bomItemId}`).expect(200);
-      expect(res.body.data).toEqual({ deletedId: bomItemId, linkedPurchaseOrderCount: 1 });
+      expect(res.body.data).toEqual({ deletedId: bomItemId, linkedPurchaseOrderCount: 0 });
 
       const itemRes = await get('/items/' + materialItemId).expect(200);
       expect(itemRes.body.data.id).toBe(materialItemId); // Item(자재 마스터)은 그대로 남아 있다
