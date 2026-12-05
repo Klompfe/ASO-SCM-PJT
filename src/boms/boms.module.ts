@@ -6,11 +6,13 @@ import { Item } from '../items/entities/item.entity';
 import { PurchaseOrder } from '../purchase-orders/entities/purchase-order.entity';
 import { BomsController } from './boms.controller';
 import { BomsService } from './boms.service';
+import { BomDuplicateCheckController } from './bom-duplicate-check.controller';
+import { BomDuplicateCheckService } from './bom-duplicate-check.service';
 
 @Module({
   imports: [TypeOrmModule.forFeature([Bom, BomItem, Item, PurchaseOrder])],
-  controllers: [BomsController],
-  providers: [BomsService],
+  controllers: [BomsController, BomDuplicateCheckController],
+  providers: [BomsService, BomDuplicateCheckService],
   exports: [TypeOrmModule],
 })
 export class BomsModule {}

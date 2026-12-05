@@ -20,7 +20,8 @@ export type TabId =
   | 'customsExchangeRates'
   | 'materialCategories'
   | 'brandPriceRules'
-  | 'threadTapeClassification';
+  | 'threadTapeClassification'
+  | 'bomDuplicateCheck';
 
 interface NavItem {
   id: TabId;
@@ -105,6 +106,12 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: 'cashVouchers', label: '입출금전표관리' },
     ],
   },
+  // PR-271: 데이터 정리 — 첫 항목은 읽기 전용 점검 화면.
+  {
+    key: 'cleanup',
+    label: '데이터 정리',
+    items: [{ id: 'bomDuplicateCheck', label: 'BOM 중복 점검' }],
+  },
 ];
 
 // 헤더 타이틀 등 다른 화면에서도 재사용할 수 있게 label 매핑을 함께 내보낸다.
@@ -125,6 +132,12 @@ const ICON_PROPS = {
 };
 
 const ICONS: Record<TabId, React.ReactNode> = {
+  bomDuplicateCheck: (
+    <svg {...ICON_PROPS}>
+      <rect x="8" y="8" width="12" height="12" rx="1.5" />
+      <path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" />
+    </svg>
+  ),
   brandPriceRules: (
     <svg {...ICON_PROPS}>
       <path d="M12 2l3 7h7l-5.5 4.5L18 21l-6-4-6 4 1.5-7.5L2 9h7z" />

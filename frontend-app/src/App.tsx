@@ -23,6 +23,7 @@ import { ExportShipmentManager } from './components/ExportShipmentManager';
 import { ExportPerformanceReport } from './components/ExportPerformanceReport';
 import { BomRequirementReport } from './components/BomRequirementReport';
 import { BomDuplicateReview } from './components/BomDuplicateReview';
+import { BomDuplicateCheck } from './components/BomDuplicateCheck';
 import { OuterFabricAuditList } from './components/OuterFabricAuditList';
 import { ExportShipmentDefaultsManager } from './components/ExportShipmentDefaultsManager';
 import { HsCodeManager } from './components/HsCodeManager';
@@ -465,6 +466,7 @@ function App() {
         case 'materialCategories': return <MaterialCategoriesManager />;
         case 'brandPriceRules': return <BrandPriceRulesManager />;
         case 'statusCodes': return <StatusCodesManager />;
+        case 'bomDuplicateCheck': return <BomDuplicateCheck />;
         default:
           // Routing Fallback: If unknown, default to Dashboard
           return <Dashboard />;

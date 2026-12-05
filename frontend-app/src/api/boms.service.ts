@@ -163,3 +163,63 @@ export interface OuterFabricAuditParams {
 }
 export const getOuterFabricAudit = (params: OuterFabricAuditParams = {}): Promise<OuterFabricAuditResponse> =>
   apiClient.get('/boms/outer-fabric-audit', { params });
+
+// PR-271: BOM 행 중복 점검(읽기 전용 GET 2개).
+export interface BomDuplicateSummaryRow {
+  styleNo: string;
+  activeBomId: number;
+  bomCount: number;
+  totalRows: number;
+  exactDuplicateExtraRows: number;
+  looseDuplicateExtraRows: number;
+  linkedRows: number;
+  skippedEmptyKeyRows: number;
+}
+
+export interface BomDuplicateSummaryResponse {
+  items: BomDuplicateSummaryRow[];
+  total: number;
+  page: number;
+  limit: number;
+  styleCount: number;
+  skippedEmptyKeyRows: number;
+}
+
+export interface BomDuplicateDetailRow {
+  id: number;
+  materialId: number | null;
+  materialName: string;
+  category: string;
+  colorCode: string;
+  spec: string;
+  consumption: number;
+  requiredQty: number;
+  supplier: string | null;
+  hasComposition: boolean;
+  linkedPoCount: number;
+}
+
+export interface BomDuplicateGroup {
+  kind: 'EXACT' | 'LOOSE';
+  key: { category: string; colorCode: string; spec: string; consumption: number };
+  rows: BomDuplicateDetailRow[];
+}
+
+export interface BomDuplicateDetailResponse {
+  styleNo: string;
+  activeBomId: number;
+  bomCount: number;
+  totalRows: number;
+  exactDuplicateExtraRows: number;
+  looseDuplicateExtraRows: number;
+  skippedEmptyKeyRows: number;
+  linkedRows: number;
+  groups: BomDuplicateGroup[];
+  inactiveBoms: { bomId: number; rowCount: number }[];
+}
+
+export const getBomDuplicateSummary = (params: { onlyDuplicated: boolean; styleNo?: string; page: number; limit: number }): Promise<BomDuplicateSummaryResponse> =>
+  apiClient.get('/boms/duplicate-check', { params: { ...params, onlyDuplicated: String(params.onlyDuplicated) } });
+
+export const getBomDuplicateDetail = (styleNo: string): Promise<BomDuplicateDetailResponse> =>
+  apiClient.get(`/boms/duplicate-check/${encodeURIComponent(styleNo)}`);
