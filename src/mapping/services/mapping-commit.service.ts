@@ -643,6 +643,42 @@ export class MappingCommitService {
         }
       }
 
+      // PR-273: 연결된 발주(취소 제외)가 있는 BOM 행의 제거·교체는 쓰기 전에 요청 전체를 거부한다(일부만 적용하지 않음).
+      // 판정은 PR-272 와 같은 linkedPurchaseOrderWhere — (스타일, 교체 전 기존 자재) 단위라 같은 자재의 중복 행은 함께 막힌다.
+      const blockedRemove: string[] = [];
+      const blockedReplace: string[] = [];
+      const linkedCountByMaterial = new Map<number, number>();
+      const seenBlockedRows = new Set<number>();
+      for (const action of actions) {
+        if (action.type !== 'REMOVE' && action.type !== 'REPLACE') continue;
+        const target = (bom.items ?? []).find((i) => i.id === action.bomItemId)!;
+        if (seenBlockedRows.has(target.id)) continue;
+        const materialId = target.material?.id;
+        if (materialId == null) continue;
+        let linkedCount = linkedCountByMaterial.get(materialId);
+        if (linkedCount === undefined) {
+          linkedCount = await queryRunner.manager.count(PurchaseOrder, { where: linkedPurchaseOrderWhere(styleNo, materialId) });
+          linkedCountByMaterial.set(materialId, linkedCount);
+        }
+        if (linkedCount > 0) {
+          seenBlockedRows.add(target.id);
+          const label = `${target.category ?? ''}/${target.material?.name ?? ''}/${target.colorCode ?? ''}/${target.spec ?? ''} 발주 ${linkedCount}건`;
+          (action.type === 'REMOVE' ? blockedRemove : blockedReplace).push(label);
+        }
+      }
+      const describeBlocked = (labels: string[]) =>
+        labels.slice(0, 10).join('; ') + (labels.length > 10 ? ` 외 ${labels.length - 10}건` : '');
+      if (blockedRemove.length > 0 || blockedReplace.length > 0) {
+        const parts: string[] = [];
+        if (blockedRemove.length > 0) {
+          parts.push(`발주·입고·선적이 연결된 행은 엑셀 기준으로 제거할 수 없습니다 — ${describeBlocked(blockedRemove)}`);
+        }
+        if (blockedReplace.length > 0) {
+          parts.push(`발주·입고·선적이 연결된 행은 엑셀 기준으로 교체할 수 없습니다 — ${describeBlocked(blockedReplace)}`);
+        }
+        throw new BadRequestException(`${parts.join(' / ')}. 적용된 내용은 없습니다.`);
+      }
+
       const totalQty = Number(bom.style?.overview?.totalQty);
       const hasTotalQty = Number.isFinite(totalQty) && totalQty > 0;
       let items = [...(bom.items ?? [])];
@@ -714,15 +750,6 @@ export class MappingCommitService {
           applied.added++;
         } else if (action.type === 'REMOVE') {
           const bomItem = items.find((i) => i.id === action.bomItemId)!;
-          const materialId = bomItem.material?.id;
-          if (materialId != null) {
-            const linkedCount = await queryRunner.manager.count(PurchaseOrder, {
-              where: { styleNo, itemId: materialId, status: Not(PurchaseOrderStatus.CANCELLED) },
-            });
-            if (linkedCount > 0) {
-              warnings.push(`BomItem #${bomItem.id}(${bomItem.material?.name ?? ''}) 제거 — 연결된 발주(취소 제외) ${linkedCount}건이 있습니다.`);
-            }
-          }
           await queryRunner.manager.delete(BomItem, bomItem.id);
           items = items.filter((i) => i.id !== bomItem.id);
           this.logger.log(`BomItem #${bomItem.id} 제거(엑셀 기준 — 자재 마스터/발주는 유지)`);

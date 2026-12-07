@@ -14,7 +14,7 @@ import { AllExceptionsFilter } from '../src/common/filters/http-exception.filter
 import { TransformInterceptor } from '../src/common/interceptors/transform.interceptor';
 import { Bom } from '../src/boms/entities/bom.entity';
 import { BomItem } from '../src/boms/entities/bom-item.entity';
-import { PurchaseOrder } from '../src/purchase-orders/entities/purchase-order.entity';
+import { PurchaseOrder, PurchaseOrderStatus } from '../src/purchase-orders/entities/purchase-order.entity';
 
 // PR-198: 작지 AI로 먼저 만들어진 BOM(요척 2.7, 이름 변형) 위에 자재명세 엑셀을 올리는
 // 시나리오 — 저장 전 기존 BOM과 비교(bom-diff)하고, 사람이 고른 동작(bom-reconcile)만
@@ -163,21 +163,128 @@ describe('자재명세 엑셀 ↔ 기존 BOM 비교·반영 (PR-198)', () => {
       await post('/mapping/bom-reconcile').send({ styleNo: 'RCL-NO-BOM', actions: [] }).expect(404);
     });
 
-    it('REMOVE해도 자재 마스터(Item)와 기존 발주는 그대로 남는다', async () => {
+    // PR-273: 연결된 발주가 있는 행의 REMOVE 는 이제 거부된다(이전에는 경고만 하고 제거).
+    it('연결된 발주가 있는 행의 REMOVE 는 400 이고 행·자재 마스터·발주가 그대로 남는다', async () => {
       const bom = await dataSource.getRepository(Bom).findOneOrFail({ where: { style: { styleNo: STYLE } }, relations: ['items', 'items.material'] });
       const dadeItem = bom.items.find((i) => i.material.name === '다데<실크>')!;
 
       const res = await post('/mapping/bom-reconcile').send({
         styleNo: STYLE,
         actions: [{ type: 'REMOVE', bomItemId: dadeItem.id }],
-      }).expect(201);
-      expect(res.body.data.warnings.some((w: string) => w.includes('연결된 발주(취소 제외) 1건'))).toBe(true);
+      }).expect(400);
+      expect(res.body.message.message).toContain('연결된 행은 엑셀 기준으로 제거할 수 없습니다');
 
       const remainingBom = await dataSource.getRepository(Bom).findOneOrFail({ where: { style: { styleNo: STYLE } }, relations: ['items'] });
-      expect(remainingBom.items.map((i) => i.id)).not.toContain(dadeItem.id);
+      expect(remainingBom.items.map((i) => i.id)).toContain(dadeItem.id);
 
       const po = await dataSource.getRepository(PurchaseOrder).findOne({ where: { itemId: dadeItem.material.id, styleNo: STYLE } });
       expect(po).not.toBeNull(); // 발주는 그대로
+    });
+  });
+
+  // PR-273: 연결된 행(같은 스타일 + 같은 자재의 취소 아닌 발주)의 제거·교체는 요청 전체를 거부한다.
+  describe('A-3. POST /mapping/bom-reconcile — 연결된 행 보호 (PR-273)', () => {
+    const S = 'RCL-LINK-A';
+    const OTHER = 'RCL-LINK-B';
+    const mat = (n: string) => `Test Mat ${n}`;
+    const rowsOf = async (styleNo: string) => {
+      const bom = await dataSource.getRepository(Bom).findOneOrFail({ where: { style: { styleNo } }, relations: ['items', 'items.material'] });
+      return bom.items
+        .map((i) => ({ id: i.id, material: i.material.id, name: i.material.name, color: i.colorCode, spec: i.spec, consumption: Number(i.consumption), requiredQty: Number(i.requiredQty) }))
+        .sort((a, b) => a.id - b.id);
+    };
+    const snapshot = async () => ({
+      rows: await rowsOf(S),
+      items: await dataSource.getRepository('Item').count(),
+      pos: (await dataSource.getRepository(PurchaseOrder).find({ order: { id: 'ASC' } })).map((p) => ({ id: p.id, status: p.status, styleNo: p.styleNo, itemId: p.itemId })),
+    });
+    const idOf = async (n: string) => (await rowsOf(S)).find((r) => r.name === mat(n))!.id;
+    const matId = async (n: string) => (await rowsOf(S)).find((r) => r.name === mat(n))!.material;
+    const makePo = async (itemId: number, styleNo?: string, status?: PurchaseOrderStatus) => {
+      const res = await post('/purchase-orders').send({ supplierId, itemId, quantity: 5, unitPrice: 1, ...(styleNo !== undefined ? { styleNo } : {}) }).expect(201);
+      if (status) await dataSource.getRepository(PurchaseOrder).update(res.body.data.id, { status });
+    };
+
+    beforeAll(async () => {
+      const bomItems = ['LINKED', 'FREE', 'CANC', 'RECV', 'OTHSTYLE', 'NOSTYLE'].map((n) => ({ category: '부자재', itemName: mat(n), colorCode: 'C1', spec: 'S1', consumption: 1, requiredQty: 10 }));
+      await post('/mapping/commit').send({ styleNo: S, overviewData: { styleNo: S, factory: 'F', totalQty: 10, buyer: 'B' }, bomItems }).expect(201);
+      await post('/mapping/commit').send({ styleNo: OTHER, overviewData: { styleNo: OTHER, factory: 'F', totalQty: 10, buyer: 'B' }, bomItems: [bomItems[4]] }).expect(201);
+      await makePo(await matId('LINKED'), S); // 연결
+      await makePo(await matId('CANC'), S, PurchaseOrderStatus.CANCELLED); // 취소만 → 연결 아님
+      await makePo(await matId('RECV'), S, PurchaseOrderStatus.RECEIVED); // 입고 완료도 연결
+      await makePo(await matId('OTHSTYLE'), OTHER); // 다른 스타일의 같은 자재 → 연결 아님
+      await makePo(await matId('NOSTYLE')); // styleNo 없는 발주 → 연결 아님
+    });
+
+    it('연결된 행 REMOVE → 400, 메시지에 행 식별·발주 건수, DB 불변', async () => {
+      const before = await snapshot();
+      const res = await post('/mapping/bom-reconcile').send({ styleNo: S, actions: [{ type: 'REMOVE', bomItemId: await idOf('LINKED') }] }).expect(400);
+      expect(res.body.message.message).toContain('연결된 행은 엑셀 기준으로 제거할 수 없습니다 — ');
+      expect(res.body.message.message).toContain(`${mat('LINKED')}/C1/S1 발주 1건`);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it('연결된 행 REPLACE → 400, DB 불변(새 자재도 만들지 않는다)', async () => {
+      const before = await snapshot();
+      const res = await post('/mapping/bom-reconcile').send({
+        styleNo: S,
+        actions: [{ type: 'REPLACE', bomItemId: await idOf('LINKED'), newItem: { itemName: 'Test Replacement Z', category: '부자재', consumption: 3 } }],
+      }).expect(400);
+      expect(res.body.message.message).toContain('연결된 행은 엑셀 기준으로 교체할 수 없습니다 — ');
+      expect(res.body.message.message).toContain(`${mat('LINKED')}/C1/S1 발주 1건`);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it('입고 완료(RECEIVED) 발주도 연결 → 거부', async () => {
+      const before = await snapshot();
+      await post('/mapping/bom-reconcile').send({ styleNo: S, actions: [{ type: 'REMOVE', bomItemId: await idOf('RECV') }] }).expect(400);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it('연결 행과 비연결 행이 섞이면 전체 거부 — ADD·OVERWRITE·비연결 REMOVE 도 처리되지 않는다', async () => {
+      const before = await snapshot();
+      await post('/mapping/bom-reconcile').send({
+        styleNo: S,
+        actions: [
+          { type: 'ADD', newItem: { itemName: 'Test Added Y', category: '부자재', consumption: 1 } },
+          { type: 'OVERWRITE', bomItemId: await idOf('FREE'), newItem: { itemName: mat('FREE'), category: '부자재', consumption: 9 } },
+          { type: 'REMOVE', bomItemId: await idOf('CANC') },
+          { type: 'REMOVE', bomItemId: await idOf('LINKED') },
+        ],
+      }).expect(400);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it('취소된 발주만 / 다른 스타일 발주만 / styleNo 없는 발주만 있는 행은 연결 아님 — REPLACE·REMOVE 성공', async () => {
+      const res = await post('/mapping/bom-reconcile').send({
+        styleNo: S,
+        actions: [
+          { type: 'REPLACE', bomItemId: await idOf('CANC'), newItem: { itemName: 'Test Replacement Z', category: '부자재', consumption: 2 } },
+          { type: 'REMOVE', bomItemId: await idOf('OTHSTYLE') },
+          { type: 'REMOVE', bomItemId: await idOf('NOSTYLE') },
+        ],
+      }).expect(201);
+      expect(res.body.data.applied).toEqual({ overwritten: 0, added: 0, removed: 2, replaced: 1 });
+      expect(res.body.data.warnings).toEqual([]);
+      const names = (await rowsOf(S)).map((r) => r.name);
+      expect(names).toContain('Test Replacement Z');
+      expect(names).not.toContain(mat('OTHSTYLE'));
+      expect(names).not.toContain(mat('NOSTYLE'));
+    });
+
+    it('연결되지 않은 행 REMOVE 는 이전과 같이 성공, ADD·OVERWRITE 요청은 연결된 행이 있어도 영향 없음(회귀)', async () => {
+      const res = await post('/mapping/bom-reconcile').send({
+        styleNo: S,
+        actions: [
+          { type: 'ADD', newItem: { itemName: 'Test Added Y', category: '부자재', consumption: 1 } },
+          { type: 'OVERWRITE', bomItemId: await idOf('LINKED'), newItem: { itemName: mat('LINKED'), category: '부자재', consumption: 4 } },
+          { type: 'REMOVE', bomItemId: await idOf('FREE') },
+        ],
+      }).expect(201);
+      expect(res.body.data.applied).toEqual({ overwritten: 1, added: 1, removed: 1, replaced: 0 });
+      const rows = await rowsOf(S);
+      expect(rows.find((r) => r.name === mat('LINKED'))!.consumption).toBe(4);
+      expect(rows.map((r) => r.name)).toContain('Test Added Y');
     });
   });
 

@@ -9,6 +9,7 @@ import { ImportFile } from '../../imports/entities/import-file.entity';
 import { Item } from '../../items/entities/item.entity';
 import { MasterStyle } from '../../styles/entities/master-style.entity';
 import { PurchaseOrder, PurchaseOrderStatus } from '../../purchase-orders/entities/purchase-order.entity';
+import { linkedPurchaseOrderWhere } from '../../purchase-orders/utils/linked-purchase-order.util';
 import { CommitMappingDto } from '../dto/commit-mapping.dto';
 import { AiBomItemDto } from '../../sales-orders/dto/ai-analysis.dto';
 import { BomDiffRequestDto } from '../dto/bom-diff.dto';
@@ -1449,6 +1450,12 @@ describe('MappingCommitService', () => {
       hsCode: null,
     });
 
+    // clearAllMocks 는 mockResolvedValue 를 되돌리지 않으므로, 이 블록의 테스트가 count 값을 서로 넘기지 않게 0 으로 맞춘다.
+    beforeEach(() => {
+      mockQueryRunnerManager.count.mockReset();
+      mockQueryRunnerManager.count.mockResolvedValue(0);
+    });
+
     const bomFixture = (items: BomItem[]): Bom => ({
       id: 77,
       bomNo: 'BOM-MB73SKM109Z-001',
@@ -1491,17 +1498,17 @@ describe('MappingCommitService', () => {
       expect(bomItemSave[1]).toEqual(expect.objectContaining({ consumption: 1, requiredQty: 980 }));
     });
 
-    it('REMOVE — 행을 제거해도 Item/발주는 건드리지 않고, 연결 발주가 있으면 warnings에 남는다', async () => {
+    it('REMOVE — 연결된 발주가 없으면 행만 제거하고 Item/발주는 건드리지 않는다', async () => {
       const existing = bomItem(501, '다데<실크>', 2.7);
       mockQueryRunnerManager.find.mockResolvedValue([bomFixture([existing])]);
-      mockQueryRunnerManager.count.mockResolvedValue(3);
+      mockQueryRunnerManager.count.mockResolvedValue(0);
 
       const payload: BomReconcileRequestDto = { styleNo: 'MB73SKM109Z', actions: [{ type: 'REMOVE', bomItemId: 501 }] };
       const result = await service.reconcile(payload);
 
       expect(result.applied.removed).toBe(1);
       expect(mockQueryRunnerManager.delete).toHaveBeenCalledWith(BomItem, 501);
-      expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining('연결된 발주(취소 제외) 3건')]));
+      expect(result.warnings).toEqual([]);
     });
 
     it('REPLACE — 기존 행이 가리키는 자재를 엑셀 이름의(이미 있는) 자재로 바꾸고 값도 갱신한다', async () => {
@@ -1577,6 +1584,137 @@ describe('MappingCommitService', () => {
       await service.reconcile({ styleNo: 'MB73SKM109Z', actions: [{ type: 'REMOVE', bomItemId: 501 }] });
 
       expect(mockQueryRunnerManager.delete).not.toHaveBeenCalledWith(Item, expect.anything());
+    });
+
+    // PR-273: 연결된 발주(취소 제외)가 있는 행의 제거·교체는 쓰기 전에 요청 전체를 거부한다.
+    describe('PR-273 — 연결된 행 보호', () => {
+      const STYLE = 'TEST-STYLE-A';
+      const row = (id: number, name: string): BomItem => ({ ...bomItem(id, name, 1), colorCode: 'C1', spec: 'S1' });
+      const fixture = (items: BomItem[]): Bom => ({ ...bomFixture(items), style: { styleNo: STYLE, overview: { totalQty: 100 } } as any });
+      const linkedByMaterial = (linked: Record<number, number>) =>
+        mockQueryRunnerManager.count.mockImplementation((_entity: any, opts: any) => Promise.resolve(linked[opts.where.itemId] ?? 0));
+      const noWrites = () => {
+        expect(mockQueryRunnerManager.save).not.toHaveBeenCalled();
+        expect(mockQueryRunnerManager.delete).not.toHaveBeenCalled();
+        expect(mockQueryRunner.commitTransaction).not.toHaveBeenCalled();
+        expect(mockQueryRunner.rollbackTransaction).toHaveBeenCalledTimes(1);
+      };
+
+      it('REMOVE 대상이 연결돼 있으면 400 — 행 식별·발주 건수가 메시지에 있고 쓰기가 없다', async () => {
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A')])]);
+        linkedByMaterial({ 1501: 3 });
+
+        const err: any = await service.reconcile({ styleNo: STYLE, actions: [{ type: 'REMOVE', bomItemId: 501 }] }).catch((e) => e);
+
+        expect(err.getStatus()).toBe(400);
+        expect(err.message).toContain('연결된 행은 엑셀 기준으로 제거할 수 없습니다 — ');
+        expect(err.message).toContain('부자재/Test Fabric A/C1/S1 발주 3건');
+        noWrites();
+      });
+
+      it('REPLACE 대상이 연결돼 있으면 400 — 새 자재도 만들지 않는다', async () => {
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A')])]);
+        linkedByMaterial({ 1501: 1 });
+
+        const err: any = await service
+          .reconcile({ styleNo: STYLE, actions: [{ type: 'REPLACE', bomItemId: 501, newItem: { itemName: 'Test Fabric B', consumption: 1 } as any }] })
+          .catch((e) => e);
+
+        expect(err.getStatus()).toBe(400);
+        expect(err.message).toContain('연결된 행은 엑셀 기준으로 교체할 수 없습니다 — ');
+        expect(err.message).toContain('Test Fabric A');
+        expect(err.message).toContain('발주 1건');
+        expect(mockQueryRunnerManager.findOne).not.toHaveBeenCalled();
+        noWrites();
+      });
+
+      it('연결 행과 비연결 행이 섞이면 전체 거부 — 앞선 ADD·OVERWRITE·비연결 REMOVE 도 쓰지 않는다', async () => {
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A'), row(502, 'Test Trim B'), row(503, 'Test Trim C')])]);
+        linkedByMaterial({ 1503: 2 });
+
+        await expect(
+          service.reconcile({
+            styleNo: STYLE,
+            actions: [
+              { type: 'ADD', newItem: { itemName: 'Test New D', consumption: 1 } as any },
+              { type: 'OVERWRITE', bomItemId: 501, newItem: { itemName: 'Test Fabric A', consumption: 2 } as any },
+              { type: 'REMOVE', bomItemId: 502 },
+              { type: 'REMOVE', bomItemId: 503 },
+            ],
+          }),
+        ).rejects.toThrow('제거할 수 없습니다');
+        noWrites();
+      });
+
+      it('제거·교체가 둘 다 막히면 메시지에 두 종류가 모두 실리고, 막힌 행이 10건을 넘으면 "외 N건"으로 줄인다', async () => {
+        const many = Array.from({ length: 12 }, (_, i) => row(600 + i, `Test Mat ${i}`));
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A'), ...many])]);
+        const linked: Record<number, number> = { 1501: 1 };
+        many.forEach((m) => (linked[m.id + 1000] = 2));
+        linkedByMaterial(linked);
+
+        const err: any = await service
+          .reconcile({
+            styleNo: STYLE,
+            actions: [
+              { type: 'REPLACE', bomItemId: 501, newItem: { itemName: 'Test Fabric B', consumption: 1 } as any },
+              ...many.map((m) => ({ type: 'REMOVE' as const, bomItemId: m.id })),
+            ],
+          })
+          .catch((e) => e);
+
+        expect(err.message).toContain('제거할 수 없습니다');
+        expect(err.message).toContain('교체할 수 없습니다');
+        expect(err.message).toContain('외 2건');
+        expect(err.message).not.toContain('Test Mat 11');
+      });
+
+      it('판정은 linkedPurchaseOrderWhere(스타일, 기존 자재 id) 그대로다 — REPLACE 는 교체 전 자재 기준', async () => {
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A')])]);
+        mockQueryRunnerManager.findOne.mockResolvedValue({ id: 999, name: 'Test Fabric B' });
+
+        await service.reconcile({
+          styleNo: STYLE,
+          actions: [{ type: 'REPLACE', bomItemId: 501, newItem: { itemName: 'Test Fabric B', consumption: 1 } as any }],
+        });
+
+        expect(mockQueryRunnerManager.count).toHaveBeenCalledTimes(1);
+        expect(mockQueryRunnerManager.count).toHaveBeenCalledWith(PurchaseOrder, { where: linkedPurchaseOrderWhere(STYLE, 1501) });
+      });
+
+      it('연결되지 않은 행의 REMOVE·REPLACE 는 이전처럼 성공한다(경고 없음)', async () => {
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A'), row(502, 'Test Trim B')])]);
+        mockQueryRunnerManager.findOne.mockResolvedValue({ id: 999, name: 'Test Fabric C' });
+
+        const result = await service.reconcile({
+          styleNo: STYLE,
+          actions: [
+            { type: 'REPLACE', bomItemId: 501, newItem: { itemName: 'Test Fabric C', consumption: 1 } as any },
+            { type: 'REMOVE', bomItemId: 502 },
+          ],
+        });
+
+        expect(result.applied).toEqual({ overwritten: 0, added: 0, removed: 1, replaced: 1 });
+        expect(result.warnings).toEqual([]);
+        expect(mockQueryRunner.commitTransaction).toHaveBeenCalledTimes(1);
+      });
+
+      it('연결돼 있어도 ADD·OVERWRITE 만 있는 요청은 검사 대상이 아니다(발주 조회 없음)', async () => {
+        mockQueryRunnerManager.find.mockResolvedValue([fixture([row(501, 'Test Fabric A')])]);
+        mockQueryRunnerManager.findOne.mockResolvedValue({ id: 998, name: 'Test New D' });
+        linkedByMaterial({ 1501: 5 });
+
+        const result = await service.reconcile({
+          styleNo: STYLE,
+          actions: [
+            { type: 'OVERWRITE', bomItemId: 501, newItem: { itemName: 'Test Fabric A', consumption: 2 } as any },
+            { type: 'ADD', newItem: { itemName: 'Test New D', consumption: 1 } as any },
+          ],
+        });
+
+        expect(result.applied).toEqual({ overwritten: 1, added: 1, removed: 0, replaced: 0 });
+        expect(mockQueryRunnerManager.count).not.toHaveBeenCalled();
+      });
     });
   });
 });
