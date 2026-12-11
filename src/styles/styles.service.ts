@@ -14,6 +14,7 @@ import { UpdateMasterStyleDto } from './dto/update-master-style.dto';
 import { BrandPrefixRulesService } from '../brand-prefix-rules/brand-prefix-rules.service';
 import { classifyBrand } from '../common/utils/brand-classifier.util';
 import { findSimilarStyleNos } from './utils/style-no-similarity.util';
+import { findStyleDeleteBlockers, styleDeleteMessage } from '../purchase-orders/utils/delete-guards.util';
 
 export interface MasterStyleWithBrand extends MasterStyle {
   brand: string | null;
@@ -141,6 +142,12 @@ export class StylesService {
     await queryRunner.startTransaction();
 
     try {
+      // PR-274: 어떤 삭제보다 먼저 발주·수출 서류·수입통관 연결을 확인한다.
+      const blockers = await findStyleDeleteBlockers(queryRunner.manager, styleNo);
+      if (blockers.length > 0) {
+        throw new BadRequestException(styleDeleteMessage(blockers));
+      }
+
       const boms = await queryRunner.manager.find(Bom, { where: { style: { styleNo } } });
       const bomIds = boms.map((b) => b.id);
       if (bomIds.length > 0) {

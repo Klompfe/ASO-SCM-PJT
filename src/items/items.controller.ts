@@ -115,6 +115,14 @@ export class ItemsController {
     return await this.itemsService.getUsage(id);
   }
 
+  // PR-274: 삭제 전에 막는 사유와, 함께 지워질 취소 발주 수를 알려 준다.
+  @ApiOperation({ summary: '품목 삭제 가능 여부 미리보기 — 읽기 전용' })
+  @ApiResponse({ status: 404, description: '품목을 찾을 수 없음' })
+  @Get(':id/delete-preview')
+  async getDeletePreview(@Param('id', ParseIntPipe) id: number) {
+    return await this.itemsService.getDeletePreview(id);
+  }
+
   @ApiOperation({ summary: '품목 정보 수정' })
   @ApiResponse({ status: 200, description: '수정 성공' })
   @ApiResponse({ status: 404, description: '품목을 찾을 수 없음' })

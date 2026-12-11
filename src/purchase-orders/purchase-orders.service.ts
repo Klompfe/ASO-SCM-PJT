@@ -20,6 +20,7 @@ import { pickActiveBom } from '../boms/utils/active-bom.util';
 import { buildItemStyleUsage, attributePo } from './utils/po-style-attribution.util';
 import { IsNull, Not } from 'typeorm';
 import { DEFAULT_CURRENCY, resolveCurrencyInput } from '../common/constants/currency';
+import { findPurchaseOrderDeleteBlockers, purchaseOrderDeleteMessage } from './utils/delete-guards.util';
 
 // PR-196: "미연결 발주 정리" 화면(GET /purchase-orders/unlinked)의 행 1개.
 export interface UnlinkedPurchaseOrderRow {
@@ -548,8 +549,15 @@ export class PurchaseOrdersService {
     return await this.poRepository.save(po);
   }
 
+  // PR-274: 포장내역·입출금전표·옛 입고 기록이 있는 발주는 삭제하지 않는다(검사 → 삭제를 한 트랜잭션에서).
   async remove(id: number): Promise<void> {
     const po = await this.findOne(id);
-    await this.poRepository.remove(po);
+    await this.dataSource.transaction(async (manager) => {
+      const blockers = await findPurchaseOrderDeleteBlockers(manager, id);
+      if (blockers.length > 0) {
+        throw new BadRequestException(purchaseOrderDeleteMessage(blockers, po.status));
+      }
+      await manager.remove(po);
+    });
   }
 }

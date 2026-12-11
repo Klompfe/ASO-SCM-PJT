@@ -19,6 +19,7 @@ import { normalizeForFuzzyMatch } from '../boms/utils/bom-name-normalize.util';
 import { BomItem } from '../boms/entities/bom-item.entity';
 import { PurchaseOrder, PurchaseOrderStatus } from '../purchase-orders/entities/purchase-order.entity';
 import * as XLSX from 'xlsx';
+import { inspectItemDelete, itemDeleteMessage, type ItemDeletePreview } from '../purchase-orders/utils/delete-guards.util';
 
 // PR-239: 단위는 요척의 길이 단위(M/Y 등)여야 포장 환산(N콘/N롤)의 전제가 성립한다 —
 // ItemsManager.tsx의 같은 이름 상수(utils/bomQtyReason.ts)와 문구를 맞춘다.
@@ -315,17 +316,31 @@ export class ItemsService {
     return { styleCount, bomItemCount, orderCount };
   }
 
+  // PR-274: 삭제 가능 여부 미리보기(읽기 전용). remove() 와 같은 판정 함수를 쓴다.
+  async getDeletePreview(id: number): Promise<ItemDeletePreview> {
+    await this.findOne(id);
+    return inspectItemDelete(this.dataSource.manager, id);
+  }
+
   async remove(id: number): Promise<{ success: boolean; message: string }> {
     const item = await this.findOne(id);
 
     try {
-      await this.itemRepository.remove(item);
+      // PR-274: 미리보기와 무관하게 여기서 다시 검사한다(검사 → 삭제를 한 트랜잭션에서).
+      await this.dataSource.transaction(async (manager) => {
+        const { canDelete, blockers } = await inspectItemDelete(manager, id);
+        if (!canDelete) {
+          throw new BadRequestException(itemDeleteMessage(blockers));
+        }
+        await manager.remove(item);
+      });
       this.logger.log(`Item ID ${id} removed successfully.`);
       return {
         success: true,
         message: `ID ${id} 품목이 성공적으로 삭제되었습니다.`,
       };
     } catch (err) {
+      if (err instanceof BadRequestException) throw err;
       const error = err as Error;
       this.logger.error(`Failed to remove item ID ${id}: ${error.message}`, error.stack);
       throw new InternalServerErrorException('품목 삭제 중 오류가 발생했습니다.');
