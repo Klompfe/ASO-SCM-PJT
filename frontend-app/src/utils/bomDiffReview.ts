@@ -35,10 +35,12 @@ export function buildBomDiffDraftRows(rows: BomDiffRow[], similarPairs: BomSimil
 // 행 유형별 기본 동작. VALUE_DIFF는 건너뜀(사람이 "엑셀 값으로 덮어쓰기"를 직접 골라야
 // 함), ONLY_NEW는 추가, ONLY_EXISTING은 그대로 두기(제거는 사람이 직접 고름), SIMILAR은
 // 기본 선택 없음, SAME은 할 일이 없다 — 전부 SKIP(아무 액션도 만들지 않음)으로 표현한다.
-export function defaultDecisionFor(row: BomDiffDraftRow): BomDiffRowDecision {
+// PR-275: "일치 행 없음"(NO_MATCH)이면 새 행의 기본 동작이 추가가 아니라 건너뜀이다 — 이름이 달라
+// 같은 자재가 두 번 들어가는 것을 막는다. state 를 안 주면 이전과 같다(새 행은 추가).
+export function defaultDecisionFor(row: BomDiffDraftRow, state: ReapprovalState = 'NORMAL'): BomDiffRowDecision {
   switch (row.type) {
     case 'ONLY_NEW':
-      return 'ADD';
+      return state === 'NO_MATCH' ? 'SKIP' : 'ADD';
     case 'ONLY_EXISTING':
       return 'KEEP';
     default:
@@ -47,7 +49,19 @@ export function defaultDecisionFor(row: BomDiffDraftRow): BomDiffRowDecision {
 }
 
 export function buildDefaultDecisions(rows: BomDiffDraftRow[]): Map<string, BomDiffRowDecision> {
-  return new Map(rows.map((r) => [r.key, defaultDecisionFor(r)]));
+  const state = classifyReapprovalState(summarizeBomDiff(rows));
+  return new Map(rows.map((r) => [r.key, defaultDecisionFor(r, state)]));
+}
+
+// 사용자가 드롭다운에서 고른 값만 바꾼 새 Map — 다른 행의 선택은 그대로 둔다.
+export function withDecision(
+  decisions: Map<string, BomDiffRowDecision>,
+  key: string,
+  decision: BomDiffRowDecision,
+): Map<string, BomDiffRowDecision> {
+  const next = new Map(decisions);
+  next.set(key, decision);
+  return next;
 }
 
 // "엑셀 기준으로 모두 맞추기" — 체크만 채워 줄 뿐이고, 사람이 [적용]을 눌러야 저장된다.
@@ -93,6 +107,49 @@ export function summarizeBomDiff(rows: BomDiffDraftRow[]): BomDiffSummary {
     else if (row.type === 'SIMILAR') summary.similar++;
   }
   return summary;
+}
+
+// PR-275: 서버가 처음 돌려준 분류(rows)로만 판정한다 — 사용자의 드롭다운 선택(decisions)은 영향을 주지 않는다.
+// NO_MATCH = 같음·값 다름·유사 짝이 0 이고 기존에만 ≥ 1 이고 새 행 ≥ 1.
+// PARTIAL  = 일치(같음+값 다름+유사 짝) ≥ 1 이면서 새 행 ≥ 1 과 기존에만 ≥ 1 이 함께 있음.
+// NORMAL   = 그 밖(순수 추가, 기존에만만 있음, 전부 일치 등) — 이전과 같다.
+export type ReapprovalState = 'NO_MATCH' | 'PARTIAL' | 'NORMAL';
+
+export function classifyReapprovalState(summary: BomDiffSummary): ReapprovalState {
+  if (summary.onlyNew < 1 || summary.onlyExisting < 1) return 'NORMAL';
+  const matched = summary.same + summary.valueDiff + summary.similar;
+  return matched === 0 ? 'NO_MATCH' : 'PARTIAL';
+}
+
+export function noMatchBannerText(summary: BomDiffSummary): string {
+  return `엑셀과 같은 행이 하나도 없습니다 — 기존 ${summary.onlyExisting}행과 엑셀 ${summary.onlyNew}행의 이름이 달라 보입니다. 이대로 추가하면 같은 자재가 두 번 들어갑니다. 새 행은 '건너뜀'으로 맞춰 두었습니다.`;
+}
+
+export function partialHintText(summary: BomDiffSummary): string {
+  return `이름이 달라 같은 자재가 두 번 들어가는지 확인하세요 — 새 행 ${summary.onlyNew} · 기존에만 ${summary.onlyExisting}`;
+}
+
+// "적용" 직전 확인창 문구. NO_MATCH 에서 새 행을 하나라도 "추가"로 골랐을 때만 문구를 돌려주고(= 확인 필요),
+// 아니면 null(확인창 없음). 기존 행 수는 제거·교체로 고르지 않은(그대로 남는) 행이다.
+export function reapprovalApplyConfirmMessage(
+  rows: BomDiffDraftRow[],
+  decisions: Map<string, BomDiffRowDecision>,
+): string | null {
+  if (classifyReapprovalState(summarizeBomDiff(rows)) !== 'NO_MATCH') return null;
+  const addCount = rows.filter((r) => r.type === 'ONLY_NEW' && decisions.get(r.key) === 'ADD').length;
+  if (addCount === 0) return null;
+  const keptCount = rows.filter((r) => r.type === 'ONLY_EXISTING' && decisions.get(r.key) !== 'REMOVE').length;
+  return `같은 자재가 두 번 들어갈 수 있습니다 — 새 행 ${addCount}개를 추가하고 기존 행 ${keptCount}개는 그대로 둡니다. 계속하시겠습니까?`;
+}
+
+// 서버로 보내도 되는가: 확인이 필요 없으면 true, 필요하면 사용자가 확인해야만 true.
+export function confirmReapprovalApply(
+  rows: BomDiffDraftRow[],
+  decisions: Map<string, BomDiffRowDecision>,
+  confirmFn: (message: string) => boolean,
+): boolean {
+  const message = reapprovalApplyConfirmMessage(rows, decisions);
+  return message === null ? true : confirmFn(message);
 }
 
 function incomingToNewItem(incoming: BomDiffIncomingRow): Record<string, unknown> {

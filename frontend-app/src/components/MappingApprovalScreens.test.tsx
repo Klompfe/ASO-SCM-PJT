@@ -20,8 +20,9 @@ describe('스타일 미리보기 모달 — 이미 등록됨 경고/버튼 (PR-1
     const html = modal(true);
     expect(html).toContain('data-testid="reapprove-notice"');
     expect(html).toContain('이 Style No는 이미 등록되어 있습니다. 재승인하면 기존 데이터에 &quot;병합&quot;됩니다');
-    expect(html).toContain('새로 나온 자재만 추가됩니다');
-    expect(html).toContain('요척/필요량이 이번 파일과 다르면 자동으로 바뀌지 않습니다');
+    expect(html).toContain('&quot;기존 자재명세와 비교&quot; 화면이 열립니다');
+    expect(html).toContain('총 생산수량·선적일 등 스타일 정보는 바뀌지 않습니다');
+    expect(html).not.toContain('중복으로 쌓이지도 않습니다');
     expect(html).toContain('>재승인(병합)</button>');
     expect(html).toContain('이미 등록됨'); // 배지는 그대로
   });

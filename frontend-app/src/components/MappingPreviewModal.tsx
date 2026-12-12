@@ -18,6 +18,11 @@ import {
   applyExcelBasedDefaults,
   summarizeBomDiff,
   buildReconcileActions,
+  classifyReapprovalState,
+  noMatchBannerText,
+  partialHintText,
+  confirmReapprovalApply,
+  withDecision,
   type BomDiffDraftRow,
   type BomDiffRowDecision,
 } from '../utils/bomDiffReview';
@@ -288,12 +293,23 @@ interface BomDiffReviewViewProps {
 // PR-198: 저장 전 "기존 BOM과 비교" 화면 — 표시 전용(상태는 MappingPreviewModal이 들고 있다).
 export const BomDiffReviewView: React.FC<BomDiffReviewViewProps> = ({
   rows, decisions, summary, applying, applied, error, onDecisionChange, onApplyExcelDefaults, onApply, onClose,
-}) => (
+}) => {
+  // PR-275: 서버가 처음 돌려준 분류(summary)로만 판정한다 — 드롭다운을 바꿔도 배너·안내는 그대로다.
+  const state = classifyReapprovalState(summary);
+  return (
   <div className="p-6 overflow-y-auto flex-1 min-h-0">
     <h3 className="text-lg font-bold mb-2">기존 자재명세와 비교</h3>
+    {!applied && state === 'NO_MATCH' && (
+      <div className="mb-3 border border-red-300 bg-red-50 text-red-800 rounded p-3 text-sm font-medium" role="alert" data-testid="reapproval-no-match-banner">
+        {noMatchBannerText(summary)}
+      </div>
+    )}
     <p className="text-sm text-gray-500 mb-3">
       같음 {summary.same} · 값 다름 {summary.valueDiff} · 새 행 {summary.onlyNew} · 기존에만 {summary.onlyExisting} · 유사 짝(제안) {summary.similar}
     </p>
+    {!applied && state === 'PARTIAL' && (
+      <p className="text-xs text-amber-700 mb-3" data-testid="reapproval-partial-hint">{partialHintText(summary)}</p>
+    )}
 
     {applied && (
       <div className="mb-4 border border-green-300 bg-green-50 text-green-800 rounded p-3 text-sm" data-testid="reconcile-result">
@@ -370,7 +386,8 @@ export const BomDiffReviewView: React.FC<BomDiffReviewViewProps> = ({
       )}
     </div>
   </div>
-);
+  );
+};
 
 export const MappingPreviewModal: React.FC<MappingPreviewModalProps> = ({
   isOpen,
@@ -467,6 +484,8 @@ export const MappingPreviewModal: React.FC<MappingPreviewModalProps> = ({
 
   const handleApply = async () => {
     const styleNo = data?.styleNo || 'UNKNOWN';
+    // PR-275: 일치 행이 하나도 없는데 새 행을 "추가"로 두었다면, 확인해야만 서버로 보낸다.
+    if (!confirmReapprovalApply(diffRows, decisions, (message) => window.confirm(message))) return;
     setApplying(true);
     setError(null);
     try {
@@ -496,7 +515,7 @@ export const MappingPreviewModal: React.FC<MappingPreviewModalProps> = ({
             applying={applying}
             applied={applied}
             error={error}
-            onDecisionChange={(key, decision) => setDecisions((prev) => { const next = new Map(prev); next.set(key, decision); return next; })}
+            onDecisionChange={(key, decision) => setDecisions((prev) => withDecision(prev, key, decision))}
             onApplyExcelDefaults={handleApplyExcelDefaults}
             onApply={handleApply}
             onClose={onClose}

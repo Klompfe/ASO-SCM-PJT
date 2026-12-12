@@ -21,12 +21,24 @@ describe('재승인 안내 문구 (PR-130)', () => {
     expect(all).not.toContain('자동으로 정리되지 않습니다');
   });
 
-  it('실제 동작(병합)을 설명한다: 중복이 쌓이지 않고 새 자재만 추가, 기존 자재 삭제 안 함', () => {
+  it('실제 동작(병합)을 설명한다: 자재 행이 있으면 비교 화면, 기존 자재를 자동으로 지우거나 덮어쓰지 않음 (PR-275)', () => {
     expect(REAPPROVE_NOTICE_TITLE).toContain('병합');
-    expect(REAPPROVE_NOTICE_TITLE).toContain('중복으로 쌓이지도 않습니다');
-    expect(all).toContain('(자재명·색상·규격)이 같은 자재는 그대로 두고');
-    expect(all).toContain('새로 나온 자재만 추가');
-    expect(all).toContain('기존 자재는 삭제되지 않습니다');
+    expect(REAPPROVE_NOTICE_TITLE).toContain('기존 자재를 자동으로 지우거나 덮어쓰지 않습니다');
+    expect(all).toContain('"기존 자재명세와 비교" 화면이 열립니다');
+    expect(all).toContain('"적용"을 눌러야만 저장됩니다');
+    expect(all).toContain('자재 행이 하나도 없는 스타일: 비교 없이 바로 저장');
+  });
+
+  it('PR-275: 사실과 다른 옛 문장(중복이 쌓이지 않는다, 스타일 정보가 항상 갱신된다)이 더 이상 없다', () => {
+    expect(all).not.toContain('중복으로 쌓이지도 않습니다');
+    expect(all).not.toContain('새로 나온 자재만 추가됩니다');
+    expect(all).not.toContain('이 화면은 그 차이를 알려주지 않으므로');
+    // 자재 행이 있으면 총 생산수량·선적일은 바뀌지 않는다는 것을 분명히 한다.
+    expect(all).toContain('총 생산수량·선적일 등 스타일 정보는 바뀌지 않습니다');
+  });
+
+  it('PR-275: 이름이 달라 새 행으로 나온 자재를 추가하면 같은 자재가 두 번 들어갈 수 있다고 알린다', () => {
+    expect(all).toContain('같은 자재가 두 번 들어갈 수 있으니');
   });
 
   it('스타일 정보는 "값이 있는 항목만 갱신, 빈 항목은 기존 유지, 공장은 예외"라고 정확히 쓴다(기존 값이 무조건 유지된다고 쓰지 않는다)', () => {
@@ -41,9 +53,8 @@ describe('재승인 안내 문구 (PR-130)', () => {
     expect(all).not.toContain('총 생산수량·바이어·선적일');
   });
 
-  it('요척/필요량이 다른 자재는 자동 반영되지 않고, 이 화면이 차이를 알려주지 않으니 직접 확인하라고 안내한다', () => {
-    expect(all).toContain('요척/필요량이 이번 파일과 다르면 자동으로 바뀌지 않습니다');
-    expect(all).toContain('알려주지 않으므로');
+  it('PR-275: 요척 차이는 비교 화면에서 행마다 고른다(자동 반영 없음) — 실제로 없는 화면을 약속하지 않는다', () => {
+    expect(all).toContain('새 행·기존에만 있는 행을 어떻게 할지는 행마다 고르고');
     expect(all).not.toContain('검토 목록'); // 실제로 없는 화면을 약속하지 않는다
   });
 });
